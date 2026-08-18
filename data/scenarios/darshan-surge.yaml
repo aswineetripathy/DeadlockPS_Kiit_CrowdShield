@@ -1,0 +1,30 @@
+# Evening darshan surge with East Corridor counterflow — PRD §5.4.
+# Baseline public arrivals (G1) are gentle and pass through parking and
+# security, spreading naturally. The bus convoy (G3) enters directly at the
+# Inner Approach, next to the East Corridor bottleneck, which is what makes
+# it the acute shock rather than the ambient load.
+name: "Evening darshan surge with corridor counterflow"
+duration_min: 45
+population: 42000
+
+arrival_profile:
+  - { t_min: 0, gate: G1, rate_pps: 6 }
+  - { t_min: 8, gate: G3, rate_pps: 14 }   # bus convoy arrives
+  - { t_min: 18, gate: G3, rate_pps: 22 }  # surge begins
+
+events:
+  # The trigger: the only passage out of the East Corridor into the
+  # courtyard/sanctum complex closes while G3 is still pushing 22 pps in.
+  - t_min: 21
+    type: edge_state
+    edge: "Z05->Z06"
+    state: closed
+    reason: "Barricade collapse reported"
+  # People already past the corridor try to push back against the still-
+  # arriving crowd, cutting the corridor's effective forward capacity.
+  - t_min: 24
+    type: counterflow
+    edge: "Z04->Z05"
+    ratio: 0.35
+
+expected_outcome: "Z05 reaches CRS>80 at ~t=29min without intervention"

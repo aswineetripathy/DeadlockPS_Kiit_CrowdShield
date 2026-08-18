@@ -1,0 +1,9 @@
+[project]
+name = "crowdshield-api"
+version = "0.1.0"
+description = "CrowdShield Core — sensor fusion, digital twin, risk engine, AI layer"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
