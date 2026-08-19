@@ -1,0 +1,32 @@
+# Busy but safe — two hours of sustained peak-capacity darshan flow.
+#
+# This is the control run. It exists to answer the question every operator
+# asks of an early-warning system before they will leave it switched on: how
+# often does it cry wolf? Nothing here is dangerous — every passage stays
+# open, every gate stays open, the venue discharges at capacity throughout,
+# and the crowd keeps moving the whole time. What it *does* have is density:
+# the Inner Approach fills to roughly 4 p/m^2, which is Fruin's Orange band
+# and squarely where a threshold-on-density system raises an alarm.
+#
+# The measurement is in apps/api/scripts/replay.py and the result is a slide:
+# a system that alarms here is a system that gets ignored on the day it
+# matters. Run with:  python scripts/replay.py --scenario busy-but-safe
+name: "Busy but safe — sustained peak-capacity darshan flow"
+duration_min: 120
+population: 76000
+
+arrival_profile:
+  # Build: all three entries at once, well over what the East Corridor can
+  # pass, so the Inner Approach plaza fills up as a standing crowd.
+  - { t_min: 0, gate: G1, rate_pps: 10 }
+  - { t_min: 0, gate: G2, rate_pps: 10 }
+  - { t_min: 0, gate: G3, rate_pps: 12 }
+  # Hold: entry metered back to roughly what the venue processes, so the
+  # standing crowd neither grows nor clears for the next ninety minutes.
+  - { t_min: 30, gate: G1, rate_pps: 3 }
+  - { t_min: 30, gate: G2, rate_pps: 3 }
+  - { t_min: 30, gate: G3, rate_pps: 2 }
+
+events: [] # nothing goes wrong — that is the entire point
+
+expected_outcome: "High sustained density with no compression; zero alerts across the full 2 h"

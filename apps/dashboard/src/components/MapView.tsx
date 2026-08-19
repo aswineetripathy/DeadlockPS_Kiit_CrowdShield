@@ -3,7 +3,7 @@ import type { LngLatLike, MapGeoJSONFeature, MapLayerMouseEvent, StyleSpecificat
 import "maplibre-gl/dist/maplibre-gl.css";
 import { useEffect, useRef } from "react";
 import { ParticleSystem } from "../lib/particles";
-import { levelForDensity, LEVEL_COLOR } from "../lib/risk";
+import { levelOf, LEVEL_COLOR } from "../lib/risk";
 import type { TwinVenue, ZoneState } from "../types";
 // MapLibre derives its worker script URL from import.meta.url of its own
 // module (see maplibre-gl-dev.mjs's defaultWorkerUrl()); under Vite's dev
@@ -29,6 +29,19 @@ const BLANK_STYLE: StyleSpecification = {
   sources: {},
   layers: [{ id: "bg", type: "background", paint: { "background-color": "#0b1016" } }],
 };
+
+/** Paint every zone polygon from its current risk level. Split out because
+ * it has to run from two places: the live-state effect, and the map's own
+ * `load` handler — see the comment at the call site there. */
+function paintZones(map: MapLibreMap, twin: TwinVenue, zones: Record<string, ZoneState>) {
+  for (const z of twin.zones) {
+    const s = zones[z.id];
+    map.setFeatureState(
+      { source: "zones", id: zoneNumericId(z.id) },
+      { color: LEVEL_COLOR[levelOf(s)], density: s?.density ?? 0 },
+    );
+  }
+}
 
 export function MapView({ twin, zones, onHoverZone }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -68,11 +81,15 @@ export function MapView({ twin, zones, onHoverZone }: Props) {
 
       map.addSource("zones", { type: "geojson", data: { type: "FeatureCollection", features } });
       for (const f of features) {
-        map.setFeatureState(
-          { source: "zones", id: f.id },
-          { color: LEVEL_COLOR.green, density: 0 },
-        );
+        map.setFeatureState({ source: "zones", id: f.id }, { color: LEVEL_COLOR.green, density: 0 });
       }
+      // The stream primes a new client with current state the moment it
+      // connects, which usually beats MapLibre finishing its style load — and
+      // the effect below can only no-op until the style is ready. Painting
+      // once here from whatever has already arrived is what stops the map
+      // opening all-green next to an open RED alert when the simulator is
+      // paused and no further tick is coming to correct it.
+      paintZones(map, twin, zonesRef.current);
 
       map.addLayer({
         id: "zones-fill",
@@ -130,13 +147,8 @@ export function MapView({ twin, zones, onHoverZone }: Props) {
   // Live zone-state -> feature-state color updates.
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !map.isStyleLoaded()) return;
-    for (const z of twin.zones) {
-      const s = zones[z.id];
-      const density = s?.density ?? 0;
-      const level = levelForDensity(density);
-      map.setFeatureState({ source: "zones", id: zoneNumericId(z.id) }, { color: LEVEL_COLOR[level], density });
-    }
+    if (!map || !map.isStyleLoaded() || !map.getSource("zones")) return;
+    paintZones(map, twin, zones);
   }, [zones, twin]);
 
   // Particle animation loop, drawn on a canvas overlaid on the map.

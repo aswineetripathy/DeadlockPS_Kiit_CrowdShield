@@ -1,15 +1,20 @@
 """
-CrowdShield Core — FastAPI app. Phase 0/1 scope: serves the twin, fuses and
-streams live zone state over WebSocket, and drives/controls the CTM
-simulator (PRD §11.1, §11.3, §11.4). Risk scoring, alerting, fusion across
-multiple real sensor lanes, interventions, and the AI layer are later phases
-and are not implemented here.
+CrowdShield Core — FastAPI app. Serves the twin, runs the CTM simulator, and
+drives the tick path (fuse -> risk -> alert gate -> publish, see
+app/pipeline.py), streaming scored zone state and alerts over WebSocket
+(PRD §11.1, §11.2, §11.3, §11.4).
+
+Multi-modal sensing (privacy-gated phone mesh, vision edge) and fusion across
+them are implemented — see app/mesh.py, app/vision/, app/fusion.py. The
+intervention engine and the AI layer are later phases and are not
+implemented here.
 """
 
 from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
@@ -17,10 +22,12 @@ from typing import Literal
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
-from app.schemas import ObservationBatch, SimMessage, TickMessage, TwinVenue, ZoneState
-from app.sim.engine import CTMEngine, TICK_SECONDS
+from app.alerting import AlertEvent
+from app.config import Config, get_config
+from app.pipeline import Pipeline
+from app.schemas import Alert, AlertMessage, MeshReportBatch, ObservationBatch, SimMessage, TickMessage, TwinVenue, ZoneState
+from app.sim.engine import CTMEngine
 from app.sim.loader import load_scenario
-from app.store import Store
 from app.twin import Twin
 
 logging.basicConfig(level=logging.INFO)
@@ -63,16 +70,16 @@ class SimController:
     """Playback control over a CTMEngine (PRD §11.3 /v1/sim/control).
 
     `speed` scales wall-clock cadence, not the physics dt: each step() call
-    always advances TICK_SECONDS of simulated time (that's what the CTM's
+    always advances one tick of simulated time (that's what the CTM's
     capacity math is calibrated against — see engine.py); speed instead
     changes how often, in real time, we call step(). At speed=1 the sim
     advances in lockstep with the wall clock; at speed=8 it advances 8x
     faster than the wall clock.
     """
 
-    def __init__(self, engine: CTMEngine, store: Store, manager: ConnectionManager):
+    def __init__(self, engine: CTMEngine, pipeline: Pipeline, manager: ConnectionManager):
         self.engine = engine
-        self.store = store
+        self.pipeline = pipeline
         self.manager = manager
         self.running = False
         self.speed = 1.0
@@ -91,33 +98,39 @@ class SimController:
     async def set_speed(self, speed: float) -> None:
         self.speed = max(1.0, min(16.0, speed))
 
-    async def seek(self, t_min: float) -> None:
-        """Deterministic fast-forward from t=0 — the simulation is a pure
-        function of elapsed ticks, so this always lands on the exact same
-        state a live run would have reached, and it's fast (sub-50ms even
-        for the full 45-minute scenario, per the timing check in Phase 1)."""
+    async def seek(self, t_min: float) -> list[AlertEvent]:
+        """Deterministic fast-forward from t=0.
+
+        Every intermediate tick goes through the full pipeline, not just the
+        CTM: rate-of-change regressions, Holt windows, level hysteresis and
+        alert persistence are all stateful over ticks, so a seek that only
+        advanced the physics would land on a state no live run ever produces —
+        a corridor at 5 p/m^2 with no trend behind it and no alert open. The
+        cost of doing it properly is a few seconds for the full 45-minute
+        scenario, which is the right trade for `/v1/sim/control` being able
+        to reproduce a moment exactly rather than approximately.
+        """
         async with self._lock:
             self.engine.reset()
-            self.store.clear()
+            self.pipeline.reset()
             target = max(0.0, t_min)
+            events: list[AlertEvent] = []
             while self.engine.state.t_min < target:
                 ticks = self.engine.step()
-            if self.engine.state.t_min > 0:
-                self.store.ingest_observations(self.engine.to_observations(ticks))
-                self.store.flush_tick()
+                events += self.pipeline.process_tick(ticks).alert_events
+            return events
 
     async def reset(self) -> None:
         async with self._lock:
             self.engine.reset()
-            self.store.clear()
+            self.pipeline.reset()
             self.running = False
             self.speed = 1.0
 
-    async def tick_once(self) -> list[ZoneState]:
+    async def tick_once(self):
         async with self._lock:
             ticks = self.engine.step()
-            self.store.ingest_observations(self.engine.to_observations(ticks))
-            return self.store.flush_tick()
+            return self.pipeline.process_tick(ticks)
 
     def status_message(self) -> SimMessage:
         return SimMessage(
@@ -133,9 +146,10 @@ class App:
     """Holds process-lifetime singletons — avoids reaching for module-level
     globals mutated from request handlers, a background task, and tests."""
 
+    cfg: Config
     twin: Twin
     engine: CTMEngine
-    store: Store
+    pipeline: Pipeline
     manager: ConnectionManager
     sim: SimController
 
@@ -145,12 +159,13 @@ state = App()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    state.cfg = get_config()
     state.twin = Twin.load(TWIN_PATH)
     scenario = load_scenario(DEFAULT_SCENARIO_PATH, state.twin)
-    state.engine = CTMEngine(state.twin, scenario)
-    state.store = Store(state.twin.zone_ids())
+    state.engine = CTMEngine(state.twin, scenario, tick_seconds=state.cfg.simulation.tick_seconds)
+    state.pipeline = Pipeline(state.twin, state.engine, state.cfg)
     state.manager = ConnectionManager()
-    state.sim = SimController(state.engine, state.store, state.manager)
+    state.sim = SimController(state.engine, state.pipeline, state.manager)
     logger.info("Loaded %s", state.twin.summary())
     logger.info("Loaded scenario '%s'", scenario.name)
 
@@ -159,18 +174,30 @@ async def lifespan(app: FastAPI):
     task.cancel()
 
 
+async def _broadcast_alerts(events: list[AlertEvent]) -> None:
+    for ev in events:
+        await state.manager.broadcast(AlertMessage(event=ev.kind, alert=ev.alert))
+        if ev.kind == "opened":
+            logger.info(
+                "ALERT %s %s CRS %.1f (%s) TTC %s min at t=%.2f",
+                ev.alert.zone_id, ev.alert.level, ev.alert.crs, ev.alert.basis,
+                ev.alert.ttc_min, ev.alert.opened_at_sim_min or 0.0,
+            )
+
+
 async def _tick_loop() -> None:
     """Background driver: when running, advances the sim and broadcasts a
-    TickMessage every TICK_SECONDS of *simulated* time, paced by `speed`."""
+    TickMessage every tick of *simulated* time, paced by `speed`."""
     try:
         while True:
             if state.sim.running and state.engine.state.t_min >= state.engine.scenario.duration_min:
                 state.sim.running = False
             if state.sim.running:
-                zones = await state.sim.tick_once()
-                await state.manager.broadcast(TickMessage(zones=zones))
+                result = await state.sim.tick_once()
+                await state.manager.broadcast(TickMessage(zones=result.zones))
+                await _broadcast_alerts(result.alert_events)
                 await state.manager.broadcast(state.sim.status_message())
-                await asyncio.sleep(TICK_SECONDS / state.sim.speed)
+                await asyncio.sleep(state.engine.tick_seconds / state.sim.speed)
             else:
                 await asyncio.sleep(0.2)
     except asyncio.CancelledError:
@@ -192,34 +219,115 @@ def get_twin() -> TwinVenue:
 
 @app.get("/v1/state", response_model=list[ZoneState])
 def get_state() -> list[ZoneState]:
-    return list(state.store.latest.values())
+    return list(state.pipeline.store.latest.values())
 
 
 @app.get("/v1/zones/{zone_id}", response_model=ZoneState)
 def get_zone(zone_id: str) -> ZoneState:
-    if zone_id not in state.store.latest:
+    if zone_id not in state.pipeline.store.latest:
         raise HTTPException(404, f"Unknown zone '{zone_id}'")
-    return state.store.latest[zone_id]
+    return state.pipeline.store.latest[zone_id]
+
+
+_DURATION = re.compile(r"^(\d+(?:\.\d+)?)\s*([smh])$")
+
+
+def _parse_window(window: str) -> float:
+    """`30m` / `90s` / `2h` -> seconds. Of *simulated* time: the buffer is one
+    entry per tick, so at 8x playback a 30-minute window is 30 minutes of
+    scenario, not of wall clock."""
+    match = _DURATION.match(window.strip().lower())
+    if not match:
+        raise HTTPException(422, f"Bad window '{window}' — use e.g. 90s, 30m, 2h")
+    value, unit = float(match.group(1)), match.group(2)
+    return value * {"s": 1.0, "m": 60.0, "h": 3600.0}[unit]
 
 
 @app.get("/v1/zones/{zone_id}/history", response_model=list[ZoneState])
-def get_zone_history(zone_id: str, limit: int = 300) -> list[ZoneState]:
-    if zone_id not in state.store.latest:
+def get_zone_history(zone_id: str, window: str = "30m") -> list[ZoneState]:
+    """Scored time-series for charts (PRD §11.1)."""
+    if zone_id not in state.pipeline.store.latest:
         raise HTTPException(404, f"Unknown zone '{zone_id}'")
-    return state.store.history_window(zone_id, n=limit)
+    n = state.pipeline.store.ticks_for_window(_parse_window(window))
+    return state.pipeline.store.history_window(zone_id, n=n)
 
 
 @app.post("/v1/observations")
 async def post_observations(batch: ObservationBatch) -> dict:
-    """The one ingest door every sensing lane uses (PRD §5.1). In Phase 1
-    only the simulator's internal loop calls the equivalent in-process path;
-    this HTTP door exists now so Phase 3's real lanes (mesh, vision) need no
-    contract change to start posting here."""
-    unknown = [o.zone_id for o in batch.observations if o.zone_id not in state.store.zone_ids]
+    """The one ingest door every already-anonymised sensing lane uses (PRD
+    §5.1) — a real vision worker (`apps/api/app/vision/worker.py`, run as its
+    own edge process per PRD §5.3) posts here directly. Raw, pre-privacy-gate
+    phone reports do **not** come through this door — see `/v1/mesh/reports`."""
+    unknown = [o.zone_id for o in batch.observations if o.zone_id not in state.pipeline.store.zone_ids]
     if unknown:
         raise HTTPException(422, f"Unknown zone_id(s): {sorted(set(unknown))}")
-    state.store.ingest_observations(batch.observations)
+    state.pipeline.store.ingest_observations(batch.observations)
     return {"accepted": len(batch.observations)}
+
+
+@app.post("/v1/mesh/reports")
+async def post_mesh_reports(batch: MeshReportBatch) -> dict:
+    """Lane A's real door (PRD §5.2): raw per-phone reports, pre-aggregation
+    and pre-privacy-gate. They are pooled here and aggregated into
+    Observations by `app/mesh.py` on the pipeline's own cadence — this
+    endpoint only buffers; it does not publish anything on its own, so a
+    zone below k-anonymity never becomes visible just because a request
+    landed. See PRD §5.5 and docs/PRIVACY_AND_COMPLIANCE.md."""
+    unknown = [r.zone_id for r in batch.reports if r.zone_id not in state.pipeline.store.zone_ids]
+    if unknown:
+        raise HTTPException(422, f"Unknown zone_id(s): {sorted(set(unknown))}")
+    state.pipeline.mesh_adapter.ingest(batch.reports)
+    return {"accepted": len(batch.reports)}
+
+
+@app.get("/v1/privacy/status")
+def privacy_status() -> dict:
+    """PRD §11.3: live evidence of what the privacy gate is doing this
+    moment — which zones are currently mesh-suppressed below k, which are
+    publishing, and the k/epsilon it is enforcing. Not a claim in a document;
+    a number produced by the same code path every mesh Observation goes
+    through."""
+    status = state.pipeline.mesh_adapter.status
+    return {
+        "k_anonymity": status.k_anonymity,
+        "dp_epsilon": status.dp_epsilon,
+        "reporting_zones": status.reporting_zones,
+        "suppressed_zones": status.suppressed_zones,
+        "distinct_reporters": status.distinct_reporters,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Alerts (PRD §11.2)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/alerts", response_model=list[Alert])
+def get_alerts(active: bool = True) -> list[Alert]:
+    """Open alerts with their TTC and factor decomposition. `active=false`
+    also returns closed ones, which is what an after-action review reads."""
+    alerts = state.pipeline.alerts.active if active else state.pipeline.alerts.all_alerts()
+    return sorted(alerts, key=lambda a: a.crs, reverse=True)
+
+
+class AlertPatch(BaseModel):
+    state: Literal["acknowledged"]
+
+
+@app.patch("/v1/alerts/{alert_id}", response_model=Alert)
+async def patch_alert(alert_id: str, patch: AlertPatch) -> Alert:
+    """Acknowledge an alert. Acknowledging says an operator has seen it — it
+    does not clear it; only the risk falling back through the hysteresis band
+    closes an alert, so nobody can make a live crush disappear from the board
+    by clicking on it."""
+    alert = state.pipeline.alerts.get(alert_id)
+    if alert is None:
+        raise HTTPException(404, f"Unknown alert '{alert_id}'")
+    if alert.state == "closed":
+        raise HTTPException(409, "Alert is already closed")
+    alert.state = patch.state
+    await state.manager.broadcast(AlertMessage(event="updated", alert=alert))
+    return alert
 
 
 # ---------------------------------------------------------------------------
@@ -245,7 +353,11 @@ async def sim_control(req: SimControlRequest) -> SimMessage:
         if req.t_min is None:
             raise HTTPException(422, "seek requires t_min")
         await state.sim.seek(req.t_min)
-        await state.manager.broadcast(TickMessage(zones=list(state.store.latest.values())))
+        await state.manager.broadcast(TickMessage(zones=list(state.pipeline.store.latest.values())))
+        # Replay the seek's alert history as the current picture, not as a
+        # burst of every open/close that happened along the way.
+        for alert in state.pipeline.alerts.active:
+            await state.manager.broadcast(AlertMessage(event="opened", alert=alert))
     elif req.action == "speed":
         if req.speed is None:
             raise HTTPException(422, "speed requires speed")
@@ -272,7 +384,9 @@ async def stream(ws: WebSocket) -> None:
     try:
         # Prime the new client with current state so it doesn't wait for
         # the next tick to render anything.
-        await ws.send_text(TickMessage(zones=list(state.store.latest.values())).model_dump_json())
+        await ws.send_text(TickMessage(zones=list(state.pipeline.store.latest.values())).model_dump_json())
+        for alert in state.pipeline.alerts.active:
+            await ws.send_text(AlertMessage(event="opened", alert=alert).model_dump_json())
         await ws.send_text(state.sim.status_message().model_dump_json())
         while True:
             await ws.receive_text()  # clients don't send anything; detects disconnect

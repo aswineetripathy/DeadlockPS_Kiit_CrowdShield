@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { AlertBanner } from "./components/AlertBanner";
 import { MapView } from "./components/MapView";
 import { TransportBar } from "./components/TransportBar";
 import { ZoneList } from "./components/ZoneList";
@@ -10,7 +11,7 @@ export default function App() {
   const [twin, setTwin] = useState<TwinVenue | null>(null);
   const [twinError, setTwinError] = useState<string | null>(null);
   const [hoveredZoneId, setHoveredZoneId] = useState<string | null>(null);
-  const { zones, sim, status } = useLiveStream();
+  const { zones, alerts, sim, status } = useLiveStream();
 
   useEffect(() => {
     api.getTwin().then(setTwin).catch((e) => setTwinError(String(e)));
@@ -45,9 +46,16 @@ export default function App() {
             <span className={`h-1.5 w-1.5 rounded-full ${status === "open" ? "bg-[#3ddc84]" : "bg-white/30"}`} />
             {status === "open" ? "Live" : status === "connecting" ? "Connecting…" : "Disconnected"}
           </span>
+          {alerts.length > 0 && (
+            <span className="rounded bg-[#eb5757]/20 px-2 py-0.5 font-mono text-[#eb5757]">
+              {alerts.length} active alert{alerts.length > 1 ? "s" : ""}
+            </span>
+          )}
           <span className="font-mono tabular-nums text-white/70">👥 {totalOccupancy.toLocaleString()}</span>
         </div>
       </header>
+
+      <AlertBanner alerts={alerts} twin={twin} />
 
       <div className="flex min-h-0 flex-1">
         <main className="min-w-0 flex-1">

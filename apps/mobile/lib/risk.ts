@@ -1,14 +1,10 @@
-import type { RiskLevel } from "./types";
+import type { RiskLevel, ZoneState } from "./types";
 
-// Same density bands as apps/dashboard/src/lib/risk.ts — see that file's
-// comment for why this is derived from density rather than the not-yet-
-// computed CRS (Phase 2 risk engine).
-export function levelForDensity(density: number): RiskLevel {
-  if (density >= 6) return "critical";
-  if (density >= 5) return "red";
-  if (density >= 4) return "orange";
-  if (density >= 2) return "amber";
-  return "green";
+// The zone's level exactly as the server's risk engine scored it, never
+// re-derived on the phone — see apps/dashboard/src/lib/risk.ts. There is one
+// risk model in this system and it is the calibrated one.
+export function levelOf(state: ZoneState | null | undefined): RiskLevel {
+  return state?.level ?? "green";
 }
 
 export const LEVEL_COLOR: Record<RiskLevel, string> = {

@@ -1,4 +1,4 @@
-import type { TwinVenue, ZoneState } from "./types";
+import type { MeshReport, TwinVenue, ZoneState } from "./types";
 
 // A phone is a separate device from whatever machine runs the backend, so
 // (unlike the dashboard's dev proxy) there's no same-origin relative path
@@ -15,4 +15,13 @@ async function json<T>(res: Response): Promise<T> {
 export const api = {
   getTwin: () => fetch(`${API_BASE_URL}/v1/twin`).then((r) => json<TwinVenue>(r)),
   getState: () => fetch(`${API_BASE_URL}/v1/state`).then((r) => json<ZoneState[]>(r)),
+  // Lane A's real door (PRD §5.2) — raw per-phone reports, already stripped
+  // to zone_id/motion_state/speed_bucket/ephemeral_id/ts before they ever
+  // reach this function. See lib/mesh.ts for what builds them.
+  postMeshReports: (reports: MeshReport[]) =>
+    fetch(`${API_BASE_URL}/v1/mesh/reports`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reports }),
+    }).then((r) => json<{ accepted: number }>(r)),
 };

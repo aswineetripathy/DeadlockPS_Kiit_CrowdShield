@@ -49,6 +49,19 @@ export interface TwinVenue {
   gates: Gate[];
 }
 
+// PRD §5.2 — the on-device sensing contract. Nothing finer than these ever
+// crosses the privacy boundary; see lib/mesh.ts.
+export type MotionState = "still" | "walking" | "jostling";
+export type SpeedBucket = "stationary" | "slow" | "normal" | "fast";
+
+export interface MeshReport {
+  zone_id: string;
+  motion_state: MotionState;
+  speed_bucket: SpeedBucket;
+  ephemeral_id: string;
+  ts: string;
+}
+
 export interface ZoneState {
   zone_id: string;
   ts: string;
@@ -65,6 +78,7 @@ export interface ZoneState {
   crs: number;
   level: RiskLevel;
   ttc_min: number | null;
+  crs_forecast: number | null;
   drivers: Record<string, number>;
   confidence: number;
   modalities_agree: boolean;

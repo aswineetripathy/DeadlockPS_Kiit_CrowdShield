@@ -32,6 +32,21 @@ class Observation(BaseModel):
     No field on this model can identify a person: no device IDs, no raw
     coordinates, no imagery. That is enforced here, not by policy elsewhere —
     see PRD §5.1 and §12.1.
+
+    `counterflow` and `throughflow` are not in PRD §5.1's literal listing, but
+    PRD §6.1's per-zone state vector requires both and marks their source as
+    "fused" — i.e. they are supposed to arrive through this contract. Every
+    lane can produce them without new sensing: vision from the sign of the
+    optical-flow field and a line count, mesh from consecutive-zone transition
+    counts, the simulator from its two sub-populations. Both are optional and
+    additive, so no existing producer or consumer changes.
+
+    `ephemeral_id` is Phase 3's one addition. It is not a person identifier —
+    it is the *aggregation key* the mesh adapter uses to count distinct
+    reporters for the k-anonymity gate (PRD §5.5) before a mesh Observation is
+    ever published. It never leaves `app/mesh.py`: the k-anon/DP pass consumes
+    it and the Observation that comes out the other side does not carry it.
+    Vision and the simulator never set it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -49,9 +64,12 @@ class Observation(BaseModel):
     speed_var: Optional[float] = None  # sigma^2_v, (m/s)^2 — turbulence proxy
     divergence: Optional[float] = None  # grad.v, s^-1 (negative = compressing)
     motion_mix: Optional[dict[str, float]] = None  # {"still":.4,"walking":.5,"jostling":.1}
+    counterflow: Optional[float] = None  # kappa, 0-1, share of flow opposing the dominant direction
+    throughflow: Optional[float] = None  # Q, persons/s discharged across the zone's boundary
 
     coverage: float = Field(default=1.0, ge=0.0, le=1.0)  # fraction of zone this source can see
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)  # source self-assessed quality
+    ephemeral_id: Optional[str] = None  # pre-aggregation dedupe key only — see docstring
 
 
 class ObservationBatch(BaseModel):
@@ -60,6 +78,47 @@ class ObservationBatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     observations: list[Observation]
+
+
+# ---------------------------------------------------------------------------
+# Lane A — the raw phone-mesh wire payload (PRD §5.2)
+# ---------------------------------------------------------------------------
+#
+# This is deliberately NOT an Observation. It is what a single phone
+# transmits every report_interval_seconds, and it is pre-aggregation,
+# pre-k-anonymity, pre-differential-privacy — everything §5.5's gate exists to
+# sit in front of. It reaches the server, is pooled per zone in app/mesh.py,
+# and is discarded the moment that zone's next Observation is published; nothing
+# here is retained, logged, or exposed on any read path. `POST /v1/mesh/reports`
+# is its only door — not `/v1/observations`, which only ever carries the
+# already-anonymised output of that door.
+
+MotionState = Literal["still", "walking", "jostling"]
+SpeedBucket = Literal["stationary", "slow", "normal", "fast"]
+
+
+class MeshReport(BaseModel):
+    """One phone's report for one interval. Matches PRD §5.2's on-device
+    pipeline output exactly: `{ zone_id, motion_state, speed_bucket,
+    ephemeral_id, ts }` — nothing else crosses the privacy boundary."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    motion_state: MotionState
+    speed_bucket: SpeedBucket
+    ephemeral_id: str
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class MeshReportBatch(BaseModel):
+    """POST /v1/mesh/reports body. A phone may batch reports across its
+    poll interval (e.g. after reconnecting), so this is a list, not a
+    singleton, exactly like ObservationBatch."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reports: list[MeshReport]
 
 
 # ---------------------------------------------------------------------------
@@ -72,10 +131,11 @@ RiskLevel = Literal["green", "amber", "orange", "red", "critical"]
 class ZoneState(BaseModel):
     """Fused, per-zone snapshot produced once per tick.
 
-    Kinematic fields (density..throughflow) are populated by fusion (Phase 3).
-    Risk fields (pressure..drivers) are populated by the risk engine (Phase 2)
-    and default to an "unscored" state until then — Phase 1 emits ZoneState
-    with risk fields left at their defaults, which is expected.
+    Kinematic fields (density..occupancy) come from fusion over this tick's
+    Observations; `density_roc`, `counterflow_ratio` and `throughflow` are
+    completed by the risk engine, which is the only component that has the
+    history and the twin geometry they need. Risk fields (pressure..drivers)
+    are the risk engine's own output (PRD §6.1-§6.5).
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -98,7 +158,8 @@ class ZoneState(BaseModel):
     pressure: float = 0.0  # P = rho * sigma^2_v, s^-2
     crs: float = 0.0  # Crush Risk Score, 0-100
     level: RiskLevel = "green"
-    ttc_min: Optional[float] = None  # time-to-critical, minutes
+    ttc_min: Optional[float] = None  # minutes until predicted to cross Orange; None = not within horizon
+    crs_forecast: Optional[float] = None  # peak CRS the twin propagation predicts within the horizon
     drivers: dict[str, float] = Field(default_factory=dict)  # factor decomposition, sums to 1.0
 
     # Fusion metadata
@@ -108,23 +169,39 @@ class ZoneState(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Alert (PRD §6.6, §11.5) — shape frozen now; alerting logic lands in Phase 2
+# Alert (PRD §6.6, §11.5) — raised by app/alerting.py
 # ---------------------------------------------------------------------------
 
 AlertState = Literal["open", "acknowledged", "closed"]
+AlertBasis = Literal["observed", "forecast"]
 
 
 class Alert(BaseModel):
+    """An open finding about one zone (PRD §6.6).
+
+    An alert can be raised by what the zone *is* (`basis="observed"`) or by
+    what the twin propagation says it will *become* inside the forecast
+    horizon (`basis="forecast"`). The forecast path is what buys the lead
+    time PRD §6.5 promises: by the time a corridor's own measured CRS reaches
+    Orange, the warning is worth minutes, not the ten the product claims.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     id: str = Field(default_factory=lambda: uuid4().hex)
     zone_id: str
-    level: RiskLevel
-    crs: float
-    ttc_min: Optional[float] = None
-    drivers: dict[str, float] = Field(default_factory=dict)
-    corroborated_by: list[str] = Field(default_factory=list)  # modalities that agreed
+    level: RiskLevel  # level of `crs`, i.e. of whichever basis raised the alert
+    crs: float  # the score the alert gate fired on: max(observed, forecast peak)
+    crs_observed: float = 0.0  # the zone's CRS right now
+    crs_forecast: Optional[float] = None  # peak CRS predicted within the horizon
+    basis: AlertBasis = "observed"
+    ttc_min: Optional[float] = None  # minutes until the zone is predicted to cross Orange
+    drivers: dict[str, float] = Field(default_factory=dict)  # factor decomposition, sums to 1.0
+    confidence: float = 0.0  # zone_confidence at the time of the last update
+    corroborated_by: list[str] = Field(default_factory=list)  # sources that agreed
     opened_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    opened_at_sim_min: Optional[float] = None  # scenario time of opening, for replay analysis
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     closed_at: Optional[datetime] = None
     state: AlertState = "open"
 
@@ -245,9 +322,9 @@ class Scenario(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# WebSocket protocol (PRD §11.4) — only the message types Phase 0/1 emit.
-# Alert/recommendation/action/incident/broadcast messages are added in the
-# phases that produce them (2, 5, 6) rather than stubbed empty here.
+# WebSocket protocol (PRD §11.4) — only the message types Phase 0/1/2 emit.
+# Recommendation/action/incident/broadcast messages are added in the phases
+# that produce them (5, 6) rather than stubbed empty here.
 # ---------------------------------------------------------------------------
 
 
@@ -257,6 +334,18 @@ class TickMessage(BaseModel):
     type: Literal["tick"] = "tick"
     ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     zones: list[ZoneState]
+
+
+class AlertMessage(BaseModel):
+    """PRD §11.4 `{"type": "alert", "alert": {...}}` — emitted when an alert
+    opens, when its numbers move enough to matter, and when it closes."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["alert"] = "alert"
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    event: Literal["opened", "updated", "closed"]
+    alert: Alert
 
 
 class SimMessage(BaseModel):

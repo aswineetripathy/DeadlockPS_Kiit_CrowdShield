@@ -34,11 +34,36 @@ class Twin:
         self.graph = self._build_graph()
         self._m_per_deg_lon = M_PER_DEG_LAT * math.cos(math.radians(venue.origin_lat))
         self._centroid_cache: dict[str, tuple[float, float]] = {}
+        # Which passages touch which zone is fixed by the venue's geometry;
+        # only their *state* changes. Resolving it once turns what was a
+        # NetworkX edge-view walk per zone per forecast step into a list scan.
+        self._incident: dict[str, list[Edge]] = {
+            zid: [e for e in venue.edges if e.from_zone == zid or e.to_zone == zid] for zid in self.zones
+        }
 
     @classmethod
     def load(cls, path: str | Path) -> "Twin":
         data = json.loads(Path(path).read_text())
         return cls(TwinVenue(**data))
+
+    def clone(self) -> "Twin":
+        """An independent copy, graph and all. The forecaster mutates edge and
+        gate state while it explores the future, and must not be able to touch
+        the live venue while doing it."""
+        return Twin(self.venue.model_copy(deep=True))
+
+    def sync_configuration_from(self, other: "Twin") -> None:
+        """Adopt another twin's edge/gate configuration without rebuilding the
+        graph — how the forecaster picks up the venue's current state (a closed
+        barricade, a metered gate) at the start of each projection."""
+        for eid, edge in self.edges.items():
+            src = other.edges[eid]
+            edge.state = src.state
+            edge.counterflow_ratio = src.counterflow_ratio
+        for gid, gate in self.gates.items():
+            src_g = other.gates[gid]
+            gate.state = src_g.state
+            gate.metered_rate_pps = src_g.metered_rate_pps
 
     def _build_graph(self) -> nx.DiGraph:
         g = nx.DiGraph()
@@ -111,6 +136,46 @@ class Twin:
         if gate.state == "metered" and gate.metered_rate_pps is not None:
             return min(gate.metered_rate_pps, gate.max_throughput_pps)
         return gate.max_throughput_pps
+
+    def controlling_edge(self, zone_id: str) -> Edge | None:
+        """The open outgoing passage that governs how fast this zone can
+        discharge — the narrowest one, because a zone drains no faster than
+        its tightest exit. `Q` (throughflow, PRD §6.1) is measured across it,
+        and it is what an operator means by "the bottleneck at Z05"."""
+        out = [
+            data["edge"]
+            for _, _, data in self.graph.out_edges(zone_id, data=True)
+            if data["kind"] == "edge" and self._edge_state(data["edge"], data["direction"]) != "closed"
+        ]
+        if not out:
+            return None
+        return min(out, key=self.edge_capacity_pps)
+
+    def incident_edges(self, zone_id: str) -> list[Edge]:
+        """Every passage touching this zone that is still traversable in at
+        least one direction."""
+        return [e for e in self._incident[zone_id] if e.state != "closed"]
+
+    def configured_counterflow(self, zone_id: str) -> float:
+        """Capacity-weighted counterflow ratio over the zone's open passages.
+
+        This is the *configured* half of kappa: counterflow that an operator,
+        a marshal report, or a scenario has declared on a specific passage
+        (and that a Phase-5 `ONE_WAY` intervention sets back to zero, per PRD
+        §7.1). The measured half arrives per-tick on Observations; the risk
+        engine takes the worse of the two."""
+        num = den = 0.0
+        for edge in self.incident_edges(zone_id):
+            cap = self.edge_capacity_pps(edge)
+            num += edge.counterflow_ratio * cap
+            den += cap
+        return num / den if den else 0.0
+
+    def counterflow_map(self) -> dict[str, float]:
+        """`configured_counterflow` for every zone at once. Edge configuration
+        is fixed for the whole of a forecast projection and for the whole of a
+        live tick, so callers resolve it once instead of per zone per step."""
+        return {zid: self.configured_counterflow(zid) for zid in self.zones}
 
     def rho_crit(self) -> float:
         """Density (p/m^2) at which nominal_capacity was set — Orange onset.

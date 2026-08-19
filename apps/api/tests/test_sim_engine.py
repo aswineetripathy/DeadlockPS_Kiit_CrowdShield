@@ -123,3 +123,88 @@ def test_reset_after_barricade_event_reopens_the_edge():
     assert engine.twin.edges["Z05->Z06"].state == "open"
     assert engine.twin.edges["Z04->Z05"].counterflow_ratio == 0.0
     assert engine.state.applied_events == set()
+
+
+# ---------------------------------------------------------------------------
+# Emitted kinematics (Phase 2 calibration — see the velocity-fluctuation model
+# at the top of app/sim/engine.py)
+# ---------------------------------------------------------------------------
+
+
+def test_a_free_flowing_corridor_reads_far_below_turbulence_onset():
+    """Before the barricade closes, Z05 is a busy through-corridor carrying
+    both directions at once. Turbulence is not what is happening there, and
+    the pressure it reports has to say so — the Phase-1 emission read 3.5x
+    Helbing's threshold here, on an almost empty corridor."""
+    engine, history = _run(minutes=20)
+    _, ticks = history[-1]
+    z05 = ticks["Z05"]
+    assert z05.density * z05.speed_var < 0.2 * 0.02  # P_crit from config.yaml
+    assert z05.frustration == pytest.approx(0.0)
+
+
+def test_a_jammed_blocked_corridor_reads_inside_the_fatal_pressure_band():
+    """Helbing, Johansson & Al-Abideen (2007) found fatal crowd disasters in
+    the 0.02-0.05 s^-2 band. A cell at jam density with nowhere to discharge
+    should be past it, not near it."""
+    engine, history = _run(minutes=45)
+    _, ticks = history[-1]
+    z05 = ticks["Z05"]
+    assert z05.density * z05.speed_var > 0.05
+    assert z05.frustration == pytest.approx(1.0)
+    assert z05.motion_mix["jostling"] == pytest.approx(1.0)
+
+
+def test_motion_mix_is_a_distribution():
+    engine, history = _run(minutes=30)
+    for _, ticks in history[::200]:
+        for zt in ticks.values():
+            assert sum(zt.motion_mix.values()) == pytest.approx(1.0)
+            assert all(0.0 <= v <= 1.0 for v in zt.motion_mix.values())
+
+
+def test_a_queue_the_venue_can_serve_is_not_frustrated():
+    """Frustration is unserved *movement demand*, not queue length. The Inner
+    Approach holds tens of thousands of people moving through a 6 m passage at
+    its designed capacity — long, but nothing about it is blocked."""
+    engine, history = _run(minutes=20)
+    _, ticks = history[-1]
+    assert ticks["Z04"].count > 1000
+    assert ticks["Z04"].frustration == pytest.approx(0.0)
+
+
+def test_counterflow_is_emergent_not_configured():
+    """Z05 carries the inbound darshan queue and the outbound prasad return
+    at the same time, so the two sub-populations produce kappa on their own —
+    no scenario declares it."""
+    engine, history = _run(minutes=20)
+    _, ticks = history[-1]
+    assert ticks["Z05"].counterflow > 0.5
+    # Once the onward passage closes, the returning stream stops arriving and
+    # the corridor becomes single-direction — measured kappa collapses, and
+    # only the scenario's declared counterflow remains.
+    engine, history = _run(minutes=30)
+    _, ticks = history[-1]
+    assert ticks["Z05"].counterflow == pytest.approx(0.0)
+
+
+def test_observations_carry_the_full_state_vector():
+    engine, history = _run(minutes=25)
+    _, ticks = history[-1]
+    z05 = next(o for o in engine.to_observations(ticks) if o.zone_id == "Z05")
+    assert z05.counterflow is not None
+    assert z05.throughflow is not None
+    assert z05.motion_mix is not None and set(z05.motion_mix) == {"still", "walking", "jostling"}
+
+
+def test_the_forecast_step_size_does_not_change_the_physics():
+    """The forecaster runs the same engine at 10 s instead of 2 s. It has to
+    reach a comparable venue state, or a 15-minute projection would be
+    measuring its own step size."""
+    twin_fast = Twin.load(TWIN_PATH)
+    engine_fast = CTMEngine(twin_fast, load_scenario(SCENARIO_PATH, twin_fast), tick_seconds=10.0)
+    for _ in range(int(30 * 60 / 10.0)):
+        ticks_fast = engine_fast.step()
+    _, history = _run(minutes=30)
+    _, ticks = history[-1]
+    assert ticks_fast["Z05"].density == pytest.approx(ticks["Z05"].density, rel=0.15)

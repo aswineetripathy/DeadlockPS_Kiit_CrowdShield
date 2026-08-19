@@ -68,10 +68,34 @@ export interface ZoneState {
   crs: number;
   level: RiskLevel;
   ttc_min: number | null;
+  crs_forecast: number | null;
   drivers: Record<string, number>;
   confidence: number;
   modalities_agree: boolean;
   sources: string[];
+}
+
+export type AlertState = "open" | "acknowledged" | "closed";
+export type AlertBasis = "observed" | "forecast";
+
+export interface Alert {
+  id: string;
+  zone_id: string;
+  level: RiskLevel;
+  /** The score the gate fired on: max(observed, forecast peak). */
+  crs: number;
+  crs_observed: number;
+  crs_forecast: number | null;
+  basis: AlertBasis;
+  ttc_min: number | null;
+  drivers: Record<string, number>;
+  confidence: number;
+  corroborated_by: string[];
+  opened_at: string;
+  opened_at_sim_min: number | null;
+  updated_at: string;
+  closed_at: string | null;
+  state: AlertState;
 }
 
 export interface TickMessage {
@@ -89,4 +113,11 @@ export interface SimMessage {
   duration_min: number;
 }
 
-export type StreamMessage = TickMessage | SimMessage;
+export interface AlertMessage {
+  type: "alert";
+  ts: string;
+  event: "opened" | "updated" | "closed";
+  alert: Alert;
+}
+
+export type StreamMessage = TickMessage | SimMessage | AlertMessage;

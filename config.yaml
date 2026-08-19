@@ -1,0 +1,124 @@
+# CrowdShield calibration constants — PRD Appendix B.
+#
+# Everything the risk engine, alert gate and forecaster can be tuned by lives
+# here rather than in code: operator-tunable calibration is a product feature,
+# and it keeps the "these are calibration defaults, not physical constants"
+# claim in PRD §6.4 honest and checkable.
+#
+# Where a value differs from the PRD's Appendix B default, the reason is
+# stated inline and in docs/RISK_MODEL.md §"Calibration".
+
+risk:
+  rho_crit: 5.0 # p/m^2 — Red threshold (Fruin LOS, PRD §6.4)
+  p_crit: 0.02 # s^-2  — Helbing turbulence onset (PRD §6.2)
+
+  # PRD Appendix B says 0.5 s^-1. That figure is the right scale for *per-pixel*
+  # optical-flow divergence, which resolves the compression front; what the twin
+  # and every zone-level sensor actually produce is the zone-*averaged*
+  # divergence, which by continuity is -(drho/dt)/rho — one to two orders of
+  # magnitude smaller. At 0.5 the compression term never leaves zero. 0.01 s^-1
+  # is a zone whose occupancy e-folds in 100 s, which is a severe compression
+  # event and the right full-scale point for a zone-averaged signal.
+  divergence_ref: 0.01 # s^-1
+
+  rate_ref: 1.0 # p/m^2/min — normalisation for rho-dot
+  bias: 4.0
+  weights:
+    density: 1.6
+    pressure: 2.2 # dominant — crowd turbulence is the mechanism of crowd death
+    compression: 1.8
+    counterflow: 1.2
+    rate: 1.0
+    jostle: 0.8
+
+  density_regression_seconds: 60 # window for the rho-dot least-squares slope
+  holt: # trend extrapolation estimator (PRD §6.5, estimator 1)
+    alpha: 0.3 # level smoothing
+    beta: 0.1 # trend smoothing
+    window_seconds: 300 # 5 min
+
+levels: { green: 29, amber: 54, orange: 74, red: 89 } # CRS upper bounds
+
+alerting:
+  crs_alert_threshold: 55 # Orange onset (PRD §6.5)
+  ttc_alert_minutes: 10
+  persistence_ticks: 3
+  hysteresis_drop: 8
+  min_deescalate_seconds: 60
+  single_modality_confidence: 0.85
+
+privacy:
+  k_anonymity: 5 # PRD §5.5 — a zone below this many distinct mesh reporters publishes no mesh figure
+  dp_epsilon: 1.0 # Laplace mechanism on published zone counts, sensitivity 1
+  id_rotation_minutes: 15 # client-side; server never persists an ephemeral_id past one aggregation window
+  retention: { raw_hours: 24, series_days: 30, ledger_days: 365 }
+
+sensing:
+  # Drive Lane A (mesh) and Lane B (vision) from the simulator's own ground
+  # truth — see app/sim/mesh_swarm.py and app/vision/synthetic.py — through
+  # the real privacy gate and the real detection/flow pipeline, when true. A
+  # real deployment sets this false and feeds POST /v1/mesh/reports and
+  # POST /v1/observations from real phones and real camera workers instead;
+  # with it false Pipeline generates nothing synthetic and only fuses
+  # whatever those doors actually receive.
+  synthetic_lanes: true
+
+fusion:
+  # w(obs) = confidence * coverage * staleness_decay(age), PRD §5.6.
+  staleness_tau_seconds: 30
+  # |rho_mesh - rho_vision| / max(rho) < this => modalities_agree, PRD §5.6.
+  # Feeds the corroboration gate directly (app/alerting.py) — this is the
+  # number that decides whether two lanes reporting close-but-not-identical
+  # densities count as agreeing.
+  modalities_agree_tolerance: 0.35
+
+mesh: # Lane A — phone mesh (PRD §5.2)
+  penetration: 0.12 # estimated fraction of attendees carrying the app & reporting
+  report_interval_seconds: 12 # phone report cadence
+  aggregation_window_seconds: 30 # server-side pooling window before k-anon/DP publish
+  # Coarser than sim/vision: GPS-derived zoning (~100 m accuracy) and a
+  # 3-bucket accelerometer classifier are individually noisier signals than
+  # a calibrated camera or the twin's own physics, even before DP noise and
+  # the 1/penetration extrapolation both widen the count's uncertainty.
+  confidence: 0.75
+  # Representative scalar speed per PRD's speed_bucket category, m/s. The
+  # *variance* of these across a zone's reporters this window is mesh's own
+  # independent sigma^2_v estimate — see docs/RISK_MODEL.md "Fusion".
+  speed_bucket_ms: { stationary: 0.0, slow: 0.47, normal: 1.34, fast: 2.0 }
+
+vision: # Lane B — vision edge (PRD §5.3)
+  saturation_density_pm2: 4.5 # YOLO/detector undercounts above roughly this
+  count_confidence_floor: 0.35 # confidence on count once well past saturation
+  flow_confidence: 0.9 # confidence on flow fields — optical flow does not saturate
+  farneback: # cv2.calcOpticalFlowFarneback parameters
+    pyr_scale: 0.5
+    levels: 3
+    winsize: 15
+    iterations: 3
+    poly_n: 5
+    poly_sigma: 1.2
+  blob_detector:
+    # The dependency-free (opencv-only) default detector: threshold +
+    # connected components. Ultralytics YOLO11n (PRD §5.3's specified
+    # detector) is a real, working, pluggable alternative implementation —
+    # see app/vision/detect.py — but pulls in torch and a multi-GB CUDA
+    # toolkit even for CPU inference, so it ships behind
+    # requirements-vision.txt rather than as a default dependency.
+    threshold: 40 # grayscale binarisation threshold
+    person_footprint_m2: 0.25 # assumed single-person silhouette footprint
+
+twin:
+  specific_flow: 1.3 # persons / m / s
+  walking_speed: 1.34 # m/s free-flow
+
+routing: { alpha_risk: 3.0, beta_counterflow: 1.5, gamma_queue: 1.0 } # Phase 5
+
+simulation:
+  tick_seconds: 2
+  horizon_minutes: 15 # CTM forward-propagation horizon (PRD §6.5, estimator 2)
+  # The forecast runs on a coarser step than the live sim: a 15-minute horizon
+  # is 450 live ticks but only 90 forecast steps, an 5x cost saving that PRD
+  # §7.2 explicitly sanctions ("cut the horizon ... and the step ... before you
+  # cut candidates"). Phase 5's counterfactual sweep reuses the same machinery.
+  forecast_tick_seconds: 10
+  forecast_refresh_ticks: 5 # re-propagate every 5 live ticks (10 s of sim time)

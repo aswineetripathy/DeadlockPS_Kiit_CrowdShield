@@ -36,14 +36,39 @@ JAM_DENSITY = 8.0  # p/m^2 — see Twin.jam_capacity_persons
 WALKING_SPEED_MS = 1.34  # free-flow walking speed, m/s (PRD Appendix B)
 DARSHAN_DWELL_SECONDS = 60.0  # avg. time at the sanctum before heading to prasad counter
 
-# speed_var below is a *relative* signal — correctly near-zero when free
-# flowing, correctly rising under counterflow (see the two-point mixture
-# variance in the per-zone loop) — but its absolute scale is NOT pre-tuned
-# against Helbing's real-world P_crit = 0.02 s^-2 (PRD §6.2). That
-# calibration is risk.py's job in Phase 2, via the tunable weights already
-# reserved in PRD Appendix B (p_crit, weights.pressure, rho_crit). Do not
-# treat this constant as physically calibrated.
-BASELINE_SPEED_VARIANCE = 0.05  # (m/s)^2 — gait variability even in free flow
+# --- Velocity-fluctuation model (calibrated in Phase 2) ---------------------
+#
+# sigma^2_v is the quantity Helbing's crowd pressure P = rho * sigma^2_v is
+# built on (PRD §6.2), and it is *not* the population-wide spread of walking
+# speeds. It is the local, incoherent fluctuation of the velocity field —
+# motion that does not go anywhere. Getting that distinction right is what
+# lets the same density read "safe" when the crowd flows and "lethal" when it
+# does not, which is the whole claim in PRD §6.2.
+#
+# Phase 1 emitted a two-point mixture variance at full walking speed, which is
+# a coherent, zone-scale structure rather than a fluctuation, and landed two
+# orders of magnitude above Helbing's scale (an empty corridor read P = 0.07,
+# 3.5x the turbulence-onset threshold). This model replaces it with three
+# additive components, each with its own physical story:
+#
+#   gait        pedestrians in a stream match their neighbours' pace, so local
+#               dispersion is a small fraction of the mean speed — far smaller
+#               than the ~0.15 coefficient of variation of *free* walking
+#               speed. 0.06 is set so a smoothly-flowing crowd never exceeds
+#               ~40% of P_crit at any density, i.e. flow alone never alarms.
+#   counterflow opposing streams do generate real fluctuation where they
+#               interpenetrate, but lane formation suppresses most of it;
+#               scaled by the counterflow balance 4p(1-p).
+#   push        the crush signature: a crowd in contact (crowding) with demand
+#               it cannot serve (frustration). Set so a fully jammed, fully
+#               blocked cell reads sigma_v ~ 0.09 m/s, giving P ~ 0.09 s^-2 at
+#               jam density — well inside the 0.02-0.05 band Helbing found at
+#               fatal crowd disasters.
+#
+# These are calibration constants, not measurements. See docs/RISK_MODEL.md.
+GAIT_DISPERSION = 0.06  # sigma_v / speed, coherent flow
+COUNTERFLOW_DISPERSION = 0.12  # sigma_v / speed, at perfectly balanced counterflow
+PUSH_DISPERSION = 0.08  # sigma_v / free walking speed, at full crush
 
 # Fixed routing template for this venue's linear pilgrimage layout (PRD §4.1).
 # A zone absent from a table has no outflow of that population type — either
@@ -84,6 +109,10 @@ class ZoneTick:
     velocity: tuple[float, float]
     speed_var: float
     divergence: float
+    counterflow: float  # kappa — share of movement opposing the dominant direction
+    throughflow: float  # Q, persons/s discharged this tick
+    motion_mix: dict[str, float]  # what the phone mesh would report (still/walking/jostling)
+    frustration: float  # 0-1 share of movement demand the venue could not serve
     flow_in: float
     flow_out: float
 
@@ -98,9 +127,13 @@ class SimState:
 
 
 class CTMEngine:
-    def __init__(self, twin: Twin, scenario: Scenario):
+    def __init__(self, twin: Twin, scenario: Scenario, tick_seconds: float = TICK_SECONDS):
         self.twin = twin
         self.scenario = scenario
+        # The forecaster (app/sim/propagate.py) runs the same engine on a
+        # coarser step to cover a 15-minute horizon cheaply, so dt is an
+        # instance property rather than a module constant.
+        self.tick_seconds = tick_seconds
         self.state = SimState(occupancy={zid: {"inbound": 0.0, "outbound": 0.0} for zid in twin.zone_ids()})
         self._arrivals_by_gate = self._group_arrivals()
         self._directions = self._precompute_flow_directions()
@@ -111,6 +144,7 @@ class CTMEngine:
         # silently wrong without this).
         self._edge_snapshot = {eid: (e.state, e.counterflow_ratio) for eid, e in twin.edges.items()}
         self._gate_snapshot = {gid: g.state for gid, g in twin.gates.items()}
+        self._baseline_discharge = self._precompute_baseline_discharge()
 
     def reset(self) -> None:
         self.state = SimState(occupancy={zid: {"inbound": 0.0, "outbound": 0.0} for zid in self.twin.zone_ids()})
@@ -119,6 +153,35 @@ class CTMEngine:
             self.twin.edges[eid].counterflow_ratio = ratio
         for gid, state in self._gate_snapshot.items():
             self.twin.gates[gid].state = state
+
+    # -- Reconfiguration (used by the forecaster and, in Phase 5, by the
+    # counterfactual sweep: same engine, different starting state) ----------
+
+    def set_scenario(self, scenario: Scenario) -> None:
+        """Swap the scripted future without touching the venue configuration.
+        The forecaster uses this to run "what happens from here if nothing
+        else changes", which is a different scenario from the one being
+        replayed even though it starts from the same instant."""
+        self.scenario = scenario
+        self._arrivals_by_gate = self._group_arrivals()
+        self.state.applied_events = set()
+
+    def seed(self, occupancy: dict[str, dict[str, float]], t_min: float = 0.0) -> None:
+        """Start from someone else's crowd. Copied, not aliased — a forecast
+        that mutated the live simulation's occupancy would be a very expensive
+        bug to find."""
+        self.state = SimState(
+            t_min=t_min,
+            occupancy={zid: dict(pops) for zid, pops in occupancy.items()},
+        )
+
+    def current_arrival_rates(self) -> dict[str, float]:
+        """Arrival rate in persons/s at each entry gate, right now."""
+        return {
+            gid: self._active_rate(gid, self.state.t_min)
+            for gid, gate in self.twin.gates.items()
+            if gate.kind == "entry"
+        }
 
     # -- Setup -------------------------------------------------------------
 
@@ -139,6 +202,38 @@ class CTMEngine:
             else:
                 break
         return rate
+
+    def _precompute_baseline_discharge(self) -> dict[str, dict[str, float]]:
+        """Per zone and population, the flow the venue was *designed* to let
+        that population leave at, persons/s.
+
+        "Designed" means the baseline configuration the twin was loaded with,
+        before any scenario event or operator intervention: a passage that
+        starts closed (the West Lawn link, the emergency exits) was never part
+        of the zone's discharge capacity and its absence is not a blockage,
+        whereas the East Corridor's onward passage was — so when a barricade
+        closes it, the demand it used to carry becomes *unserved*, which is
+        exactly the quantity `frustration` measures below."""
+        baseline_state = {eid: st for eid, (st, _) in self._edge_snapshot.items()}
+        discharge: dict[str, dict[str, float]] = {}
+        for zid in self.twin.zone_ids():
+            per_pop: dict[str, float] = {}
+            for pop, table in (("inbound", INBOUND_NEXT), ("outbound", OUTBOUND_NEXT)):
+                total = 0.0
+                for dest in table.get(zid, []):
+                    if dest == OUTSIDE:
+                        total += sum(
+                            g.max_throughput_pps
+                            for g in self.twin.gates.values()
+                            if g.zone_id == zid and g.kind == "exit" and self._gate_snapshot[g.id] != "closed"
+                        )
+                        continue
+                    edge = self.twin.edge_between(zid, dest)
+                    if edge is not None and baseline_state[edge.id] != "closed":
+                        total += self.twin.edge_capacity_pps(edge)
+                per_pop[pop] = total
+            discharge[zid] = per_pop
+        return discharge
 
     def _precompute_flow_directions(self) -> dict[str, tuple[float, float]]:
         """Unit vector per zone = direction toward its primary downstream
@@ -186,7 +281,7 @@ class CTMEngine:
 
     def step(self) -> dict[str, ZoneTick]:
         self._apply_due_events()
-        dt = TICK_SECONDS
+        dt = self.tick_seconds
         occ = self.state.occupancy
 
         # 1) Requested flow: {(zone,pop) -> {dest -> persons}}
@@ -235,6 +330,18 @@ class CTMEngine:
             supply = max(0.0, self.twin.jam_capacity_persons(zid) - (occ[zid]["inbound"] + occ[zid]["outbound"]))
             scale[zid] = 1.0 if req <= supply or req == 0 else supply / req
 
+        # 2b) Movement demand this tick, per zone: what the population wanted
+        # to do, whether or not the venue let it. `want_leave` is the
+        # baseline-designed discharge (see _precompute_baseline_discharge) so a
+        # closed passage shows up as blocked demand rather than as no demand.
+        want_leave: dict[str, float] = {}
+        for zid in self.twin.zone_ids():
+            total = 0.0
+            for pop in ("inbound", "outbound"):
+                cap = self._baseline_discharge[zid][pop] * dt
+                total += min(occ[zid][pop], cap)
+            want_leave[zid] = total
+
         # 3) Apply flows atomically.
         flow_in: dict[str, float] = {zid: 0.0 for zid in self.twin.zone_ids()}
         flow_out: dict[str, float] = {zid: 0.0 for zid in self.twin.zone_ids()}
@@ -267,30 +374,60 @@ class CTMEngine:
 
         self.state.t_min += dt / 60.0
 
-        # 4) Per-zone kinematics for this tick.
+        # 4) Per-zone kinematics for this tick — what a sensor watching this
+        # zone would report. See the velocity-fluctuation model at the top of
+        # the module for why sigma^2_v is built the way it is.
         ticks: dict[str, ZoneTick] = {}
         for zid in self.twin.zone_ids():
             zone = self.twin.zone(zid)
             n_in, n_out = occ[zid]["inbound"], occ[zid]["outbound"]
             total = n_in + n_out
             density = total / zone.area_m2
+            crowding = min(1.0, density / JAM_DENSITY)
             speed_scale = max(0.0, 1.0 - total / self.twin.jam_capacity_persons(zid))
             speed = WALKING_SPEED_MS * speed_scale
             dx, dy = self._directions.get(zid, (0.0, 0.0))
 
             if total > 0:
-                net = (n_in - n_out) / total  # +1 pure inbound, -1 pure outbound
                 p_in = n_in / total
-                # Exact variance of a two-point mixture: person moves at
-                # +speed (inbound) w.p. p_in, or -speed (outbound) w.p. 1-p_in.
-                mix_var = p_in * (1 - p_in) * (2 * speed) ** 2
+                net = 2 * p_in - 1  # +1 pure inbound, -1 pure outbound
+                # kappa: the share of movement running against the dominant
+                # direction. 0 when everyone travels the same way, 1 when the
+                # two streams are perfectly balanced (PRD §6.1).
+                counterflow = 1.0 - abs(net)
             else:
                 net = 0.0
-                mix_var = 0.0
+                counterflow = 0.0
+            # 4 p(1-p), the variance factor of the same two-point mixture.
+            counterflow_balance = counterflow * (2.0 - counterflow)
 
+            # Movement demand the venue could not serve, in either direction:
+            # people who wanted to leave and could not, plus people who wanted
+            # to enter and were turned away by a full cell. This is what
+            # separates a corridor with a barricade across it from a queue that
+            # is merely long.
+            demand = want_leave[zid] + requested_in.get(zid, 0.0)
+            unserved = max(0.0, want_leave[zid] - flow_out[zid]) + max(
+                0.0, requested_in.get(zid, 0.0) - flow_in[zid]
+            )
+            frustration = min(1.0, unserved / demand) if demand > 1e-9 else 0.0
+
+            speed_var = (
+                (GAIT_DISPERSION * speed) ** 2
+                + (COUNTERFLOW_DISPERSION * speed) ** 2 * counterflow_balance
+                + (PUSH_DISPERSION * WALKING_SPEED_MS) ** 2 * crowding * frustration
+            )
             velocity = (dx * speed * net, dy * speed * net)
-            speed_var = BASELINE_SPEED_VARIANCE + mix_var
             divergence = -((flow_in[zid] - flow_out[zid]) / dt) / max(total, 1.0)
+
+            # What the phone mesh would classify (PRD §5.2): people making
+            # progress are walking; the rest are jostling if they are packed
+            # tightly enough to be in contact, and merely still if they are not.
+            motion_mix = {
+                "walking": 1.0 - frustration,
+                "jostling": frustration * crowding,
+                "still": frustration * (1.0 - crowding),
+            }
 
             ticks[zid] = ZoneTick(
                 zone_id=zid,
@@ -301,6 +438,10 @@ class CTMEngine:
                 velocity=velocity,
                 speed_var=speed_var,
                 divergence=divergence,
+                counterflow=counterflow,
+                throughflow=flow_out[zid] / dt,
+                motion_mix=motion_mix,
+                frustration=frustration,
                 flow_in=flow_in[zid],
                 flow_out=flow_out[zid],
             )
@@ -336,6 +477,9 @@ class CTMEngine:
         return cap
 
     def to_observations(self, ticks: dict[str, ZoneTick]) -> list[Observation]:
+        """Lane C: the synthetic swarm reporting through the same door as every
+        other sensor (PRD §5.4). Rounding is deliberate — a real sensor does not
+        report 14 significant figures, and it keeps the WS payload small."""
         obs = []
         for zt in ticks.values():
             obs.append(
@@ -346,8 +490,11 @@ class CTMEngine:
                     count=zt.count,
                     density=round(zt.density, 4),
                     velocity=(round(zt.velocity[0], 4), round(zt.velocity[1], 4)),
-                    speed_var=round(zt.speed_var, 4),
-                    divergence=round(zt.divergence, 5),
+                    speed_var=round(zt.speed_var, 6),
+                    divergence=round(zt.divergence, 6),
+                    motion_mix={k: round(v, 4) for k, v in zt.motion_mix.items()},
+                    counterflow=round(zt.counterflow, 4),
+                    throughflow=round(zt.throughflow, 4),
                     coverage=1.0,
                     confidence=1.0,
                 )

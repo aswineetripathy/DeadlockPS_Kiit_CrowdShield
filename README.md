@@ -6,10 +6,10 @@ Season 3, Round 2. Full product spec, phase plan, and design rationale:
 
 ## Status
 
-**Phase 0 (foundations) + Phase 1 (digital twin & crowd simulator) complete.**
-Phases 2–8 (risk engine, sensing lanes, command portal, interventions, AI
-layer, mobile completion, deliverables) are not started — see the phase plan
-in the PRD for what's next.
+**Phases 0–2 complete** — foundations, digital twin & crowd simulator, and the
+risk engine with alerting. Phases 3–8 (multi-modal sensing & fusion, command
+portal, interventions, AI layer, mobile completion, deliverables) are not
+started — see the phase plan in the PRD for what's next.
 
 ## What's here and working right now
 
@@ -21,17 +21,40 @@ in the PRD for what's next.
   resulting compression, verified to reach jam density by t≈40min with the
   upstream zone backing up in cascade — all emergent from the flow physics,
   not scripted
-- A FastAPI backend serving the twin, streaming live fused zone state over
-  WebSocket, and exposing simulator transport control (play/pause/seek/speed)
-  that can jump to any point in the 45-minute scenario in under 50ms
-- A dashboard (Vite/React/MapLibre) rendering the live venue map, colored by
-  density, with a particle overlay showing the flow field and a transport bar
+- A FastAPI backend serving the twin, streaming live scored zone state and
+  alerts over WebSocket, and exposing simulator transport control
+  (play/pause/seek/speed). Seeking replays every tick through the full
+  pipeline rather than fast-forwarding the physics alone — ~3.4 s to reach the
+  end of the 45-minute scenario — so scrubbing to a moment lands on exactly
+  the state a live run reaches, open alerts and all
+- A risk engine that scores crush risk from crowd *physics* rather than
+  headcount — Helbing's crowd pressure `P = ρ·σ²ᵥ` at its centre — and returns
+  a factor decomposition with every score, so no operator is shown a number
+  they cannot interrogate
+- Time-To-Critical from two estimators running in parallel: trend
+  extrapolation, and a causal one that propagates the crowd forward through
+  the twin's own graph and capacities. The second is what buys the lead time
+- A three-gate alert filter (persistence · corroboration · hysteresis) and the
+  alert lifecycle, streaming over the same WebSocket
+- A dashboard (Vite/React/MapLibre) rendering the live venue map coloured by
+  risk level, a risk board ranked by CRS, an alert strip carrying the
+  decomposition and corroboration, a particle flow overlay and a transport bar
 - A mobile app skeleton (Expo/React Native) fetching the twin and polling
-  live state to color the same zones on a phone
+  live state to colour and score the same zones on a phone
 
-18 backend tests pass (`apps/api/tests/`); the dashboard type-checks and
-production-builds clean; the mobile app type-checks clean, passes all 21
-`expo-doctor` checks, and bundles successfully for both iOS and Android.
+**What it measurably does** (reproduce with `python scripts/replay.py`,
+written up in [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md)):
+
+| | |
+|---|---|
+| Alert on `darshan-surge` | opens **13 s** after the barricade collapses, while the corridor is still green |
+| Warning before crush conditions | **8.6 min** (PRD target: 8–10) |
+| False alarms over 2 h of `busy-but-safe` | **0** — at a sustained 4 p/m², where a density threshold alarms for 90 minutes |
+| Tick latency (fuse + risk + gate, 14 zones) | mean **2.3 ms** (budget: 500 ms) |
+
+95 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints and
+production-builds clean; the mobile app type-checks clean and passes all 21
+`expo-doctor` checks.
 
 ## Run it
 
@@ -62,22 +85,33 @@ Open the dashboard, hit play. Each app's own README has more detail.
 
 ```
 apps/
-  api/         FastAPI backend — twin, simulator, (later) risk engine, AI layer
+  api/         FastAPI backend — twin, simulator, risk engine, (later) AI layer
   dashboard/   Command portal — Vite + React + MapLibre
   mobile/      Companion app — Expo + React Native
 data/
   venue/       Generated venue graph (apps/api/scripts/gen_twin.py)
-  scenarios/   Scripted CTM scenarios
+  scenarios/   Scripted CTM scenarios — the surge, and the benign control run
 docs/
-  PRD.md       The build contract — read this first
+  PRD.md         The build contract — read this first
+  RISK_MODEL.md  How risk is scored, how it's calibrated, what it measures
+config.yaml    Every calibration constant in the system (PRD Appendix B)
 ```
 
 ## Honesty notes
 
-Two real bugs were found and fixed during Phase 1 (a missing route that let
-population accumulate without bound at the Sanctum, and a simulator reset
-that didn't undo scenario-mutated twin state) — documented in
-`apps/api/README.md` rather than swept under the rug. The mobile app's map
-rendering is verified by clean bundling, not by an actual on-device
-screenshot — there's no iOS/Android simulator in this environment; that
-needs a real-device check before Phase 8.
+Four real bugs found and fixed so far, documented in `apps/api/README.md`
+rather than swept under the rug — including one in Phase 1's emitted velocity
+variance that would have quietly collapsed the risk model into a density
+threshold, and one that let the dashboard open all-green over a red alert.
+
+The risk model's weights are **hand-set from published crowd-safety
+literature, not learned.** With no labelled stampede dataset, a learned model
+would have been fitted to our own simulator, which is circular. Phase 2
+departs from the PRD in three places — one calibration constant, the
+simulator's velocity-fluctuation model, and two additive fields on the
+`Observation` contract. Each deviation and its reasoning is in
+`docs/RISK_MODEL.md` §9, alongside the model's known limitations in §10.
+
+The mobile app's map rendering is verified by clean type-checking and
+bundling, not by an actual on-device screenshot — there's no iOS/Android
+simulator in this environment; that needs a real-device check before Phase 8.

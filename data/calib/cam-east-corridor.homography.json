@@ -1,0 +1,19 @@
+{
+  "camera_id": "cam-east-corridor",
+  "zone_ids": ["Z05"],
+  "frame_width": 640,
+  "frame_height": 480,
+  "_comment": "4-point calibration (PRD §5.3). world_points_m are Z05's own corner coordinates in the twin's local ENU metre frame (Twin.to_local_m against data/venue/mela-ground.twin.json — a 6m x 120m corridor rectangle spanning y=90..210, PRD §4.2's worked example). image_points is a synthetic camera mounted at the near (y=90) end looking down the corridor toward the far (y=210) end: near corners map wide and low in frame, far corners map narrow and high, which is what makes this a genuine perspective homography rather than an affine scale+translate — findHomography has to recover real projective distortion, not just a linear map.",
+  "image_points": [
+    [60, 460],
+    [580, 460],
+    [400, 80],
+    [240, 80]
+  ],
+  "world_points_m": [
+    [-2.997, 90.002],
+    [2.997, 90.002],
+    [2.997, 210.005],
+    [-2.997, 210.005]
+  ]
+}
