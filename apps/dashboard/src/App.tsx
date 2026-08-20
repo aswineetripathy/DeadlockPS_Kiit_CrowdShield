@@ -11,7 +11,7 @@ import { TransportBar } from "./components/TransportBar";
 import { TwinView } from "./components/TwinView";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { api } from "./lib/api";
-import type { TwinVenue } from "./types";
+import type { AIStatus, TwinVenue } from "./types";
 
 function fmtClock(tMin: number): string {
   const m = Math.floor(tMin);
@@ -28,10 +28,15 @@ export default function App() {
   // (docs/RISK_MODEL.md §11.4); until it lands, every number on screen is
   // from before it, and saying so is better than looking broken.
   const [seekingTo, setSeekingTo] = useState<number | null>(null);
+  // Whether the AI layer is configured. Fetched once: it is a property of the
+  // server's deployment, not of the scenario, and every panel that depends on
+  // it would rather say so plainly than discover it from a failed request.
+  const [aiStatus, setAIStatus] = useState<AIStatus | null>(null);
   const { zones, alerts, recommendations, actionSeq, incidentSeq, feed, sim, status } = useLiveStream();
 
   useEffect(() => {
     api.getTwin().then(setTwin).catch((e) => setTwinError(String(e)));
+    api.getAIStatus().then(setAIStatus).catch(() => {});
   }, []);
 
   // PRD §9.3 principle 1 — "one number, one action". An operator arriving at
@@ -81,6 +86,14 @@ export default function App() {
             <span className={`h-1.5 w-1.5 rounded-full ${status === "open" ? "bg-[#3ddc84]" : "bg-white/30"}`} />
             {status === "open" ? "Live" : status === "connecting" ? "Connecting…" : "Disconnected"}
           </span>
+          {aiStatus !== null && !aiStatus.available && (
+            <span
+              className="rounded bg-[#f2c94c]/15 px-2 py-0.5 font-mono text-[11px] text-[#f2c94c]"
+              title={aiStatus.reason ?? undefined}
+            >
+              AI off
+            </span>
+          )}
           {alerts.length > 0 && (
             <span className="rounded bg-[#eb5757]/20 px-2 py-0.5 font-mono text-[#eb5757]">
               {alerts.length} active alert{alerts.length > 1 ? "s" : ""}
@@ -105,6 +118,7 @@ export default function App() {
         <CommandView
           twin={twin}
           zones={zones}
+          aiStatus={aiStatus}
           feed={feed}
           incidentSeq={incidentSeq}
           recommendations={recommendations}
@@ -124,7 +138,7 @@ export default function App() {
           {view === "incidents" && (
             <IncidentsView twin={twin} incidentSeq={incidentSeq} onSelectZone={selectZone} />
           )}
-          {view === "reports" && <ReportsView />}
+          {view === "reports" && <ReportsView status={aiStatus} />}
           {view === "audit" && <AuditView />}
           {view === "privacy" && <PrivacyView />}
         </div>

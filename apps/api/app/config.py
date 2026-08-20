@@ -196,6 +196,42 @@ class InterventionsConfig(_Model):
     cost: ActionCosts
 
 
+class AIEffort(_Model):
+    """`output_config.effort` per call site (PRD §8)."""
+
+    copilot: str
+    broadcast: str
+    incident: str
+    report: str
+
+
+class AIMaxTokens(_Model):
+    copilot: int = Field(gt=0)
+    broadcast: int = Field(gt=0)
+    incident: int = Field(gt=0)
+    report: int = Field(gt=0)
+
+
+class AIIncidentsConfig(_Model):
+    """PRD §8.3 — what a corroborated cluster of citizen reports is worth to
+    the risk engine."""
+
+    cluster_window_minutes: float = Field(gt=0)
+    min_reports_for_signal: int = Field(ge=1)
+    reports_for_full_jostle: int = Field(ge=1)
+    confidence: float = Field(ge=0, le=1)
+    coverage: float = Field(ge=0, le=1)
+
+
+class AIConfig(_Model):
+    model: str
+    effort: AIEffort
+    max_tokens: AIMaxTokens
+    copilot_max_iterations: int = Field(ge=1)
+    languages: list[str] = Field(min_length=1)
+    incidents: AIIncidentsConfig
+
+
 class SimulationConfig(_Model):
     tick_seconds: float = Field(gt=0)
     horizon_minutes: float = Field(gt=0)
@@ -215,6 +251,7 @@ class Config(_Model):
     twin: TwinConfig
     routing: RoutingConfig
     interventions: InterventionsConfig
+    ai: AIConfig
     simulation: SimulationConfig
 
     @classmethod

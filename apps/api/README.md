@@ -1,17 +1,23 @@
 # CrowdShield Core
 
 FastAPI backend. Serves the digital twin, runs the Cell Transmission Model
-crowd simulator, fuses phone-mesh, vision and simulator observations into
-per-zone state, scores crush risk, gates alerts, ranks counterfactual
-interventions, routes people around danger, and streams all of it live over
-WebSocket. The AI layer is a later phase — see `docs/PRD.md`.
+crowd simulator, fuses phone-mesh, vision, simulator and citizen-report
+observations into per-zone state, scores crush risk, gates alerts, ranks
+counterfactual interventions, routes people around danger, drives the AI
+layer, and streams all of it live over WebSocket.
 
-Two companion write-ups, both reproducible from `scripts/replay.py`:
+Three companion write-ups:
 
 - [`docs/RISK_MODEL.md`](../../docs/RISK_MODEL.md) — how risk is scored, how
   it is calibrated, and what it measures
 - [`docs/INTERVENTIONS.md`](../../docs/INTERVENTIONS.md) — the counterfactual
   engine, its ranking function, and what approving an option actually does
+- [`docs/AI_LAYER.md`](../../docs/AI_LAYER.md) — the copilot and its tools,
+  multilingual broadcast, incident clustering, and §7's account of what is
+  verified without credentials and what is not
+
+The AI layer needs `ANTHROPIC_API_KEY` (or `ant auth login`). Without it the
+server runs normally and `GET /v1/ai/status` says what is missing.
 
 ## Run
 
@@ -29,7 +35,7 @@ uvicorn app.main:app --reload --port 8000
 pytest tests/ -v
 ```
 
-334 tests. The twin graph (connectivity, the East-Corridor cut-vertex
+395 tests. The twin graph (connectivity, the East-Corridor cut-vertex
 invariant the scripted scenario depends on), the CTM engine (congestion
 timing, population conservation, event application, reset correctness, and the
 calibrated kinematics it emits), the risk engine (the score and its
@@ -38,7 +44,11 @@ decomposition, level hysteresis, both TTC estimators), the alert gate
 both sensing lanes, the intervention engine (action legality, twin effects,
 venue-wide ranking, the approval fan-out), risk-weighted routing (including
 that A\*'s heuristic is admissible and its answer matches an exhaustive
-search), and the HTTP/WS surface.
+search), the AI layer (the cached brief's byte-stability, the tool surface and its
+proposal gate, the copilot's SSE protocol, the broadcast rules, incident
+clustering and the manual sensing lane), and the HTTP/WS surface. The
+Anthropic SDK is replaced by a fake throughout — see `docs/AI_LAYER.md` §7
+for what that leaves unverified.
 
 `tests/test_scenarios.py` replays both full scenarios through the real
 pipeline and asserts the two numbers Phase 2 is judged on — alert lead time on
@@ -99,6 +109,12 @@ which is how the venue's East-Corridor-as-bottleneck geometry stays exact
   factor decomposition, risk levels with hysteresis, Time-To-Critical
 - `app/alerting.py` — the three-gate alert filter and the alert lifecycle
 - `app/tasks.py` — marshal dispatch and the forward-only task lifecycle
+- `app/ai/` — the AI layer (PRD §8). `client.py` is the *only* module that
+  touches the Anthropic SDK, which is what lets the rest be tested without a
+  network; `brief.py` builds the cached, byte-stable system prompt;
+  `tools.py` the six copilot tools and the proposal gate; `copilot.py` the
+  turn and its SSE protocol; `broadcast.py` the eight-language generation;
+  `reports.py` normalisation and the after-action report
 - `app/interventions.py` — the counterfactual engine (PRD §7): the legal
   action space enumerated from live twin state, one mutation function used by
   both the sweep and the approval, venue-wide ranking, and the execution

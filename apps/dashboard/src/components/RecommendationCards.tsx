@@ -12,6 +12,7 @@ interface Props {
   onApprove: (option: Recommendation) => Promise<void>;
   onDismiss: (optionId: string) => void;
   onRefresh: () => void;
+  onAnnounce?: () => void;
 }
 
 /** PRD §7.3's card, task 5.5. Three ranked options, each with its predicted
@@ -33,6 +34,7 @@ export function RecommendationCards({
   onApprove,
   onDismiss,
   onRefresh,
+  onAnnounce,
 }: Props) {
   const [dismissed, setDismissed] = useState<Set<string>>(new Set());
   const options = (set?.options ?? []).filter((o) => !dismissed.has(o.id));
@@ -51,14 +53,25 @@ export function RecommendationCards({
       <div className="flex shrink-0 items-center gap-2 border-b border-white/10 px-4 py-2">
         <span className="text-xs font-medium uppercase tracking-wide text-white/40">Recommendations</span>
         {set && <span className="font-mono text-[10px] text-white/25">{zoneName}</span>}
-        <button
-          onClick={onRefresh}
-          disabled={loading}
-          className="ml-auto rounded px-1.5 py-0.5 font-mono text-[10px] text-white/40 transition hover:bg-white/5 hover:text-white/70 disabled:opacity-40"
-          title="Re-run the counterfactual sweep against the venue as it stands now"
-        >
-          {loading ? "sweeping…" : "↻ re-run"}
-        </button>
+        <div className="ml-auto flex items-center gap-1">
+          {onAnnounce && (
+            <button
+              onClick={onAnnounce}
+              className="rounded px-1.5 py-0.5 font-mono text-[10px] text-white/40 transition hover:bg-white/5 hover:text-white/70"
+              title="Compose a multilingual announcement for this zone"
+            >
+              ⌗ announce
+            </button>
+          )}
+          <button
+            onClick={onRefresh}
+            disabled={loading}
+            className="rounded px-1.5 py-0.5 font-mono text-[10px] text-white/40 transition hover:bg-white/5 hover:text-white/70 disabled:opacity-40"
+            title="Re-run the counterfactual sweep against the venue as it stands now"
+          >
+            {loading ? "sweeping…" : "↻ re-run"}
+          </button>
+        </div>
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto">

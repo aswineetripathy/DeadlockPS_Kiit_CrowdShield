@@ -442,10 +442,17 @@ class Incident(BaseModel):
     reported_by_role: ReporterRole = "citizen"
     raw_text: str = ""
     lang: str = "en"
-    cluster_id: Optional[str] = None  # Phase 6: AI-clustered dedup key; unset until then
+    cluster_id: Optional[str] = None  # "{zone}:{dedup_key}" once normalised (PRD §8.3)
     corroboration_count: int = 1
     status: IncidentStatus = "new"
+    # Phase 6 (PRD §8.3). `normalised_by` says whether the model read the
+    # report or whether it was grouped by zone and dropdown — the difference
+    # between "AI-clustered" and "sorted", and not one to leave implicit.
+    summary: str = ""
+    entities: list[str] = Field(default_factory=list)
+    normalised_by: Optional[Literal["ai", "heuristic"]] = None
     reported_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    reported_at_sim_min: float = 0.0  # scenario time, which is what clustering windows use
     updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
@@ -698,6 +705,11 @@ class Broadcast(BaseModel):
     zone_ids: list[str]
     severity: Literal["info", "advisory", "urgent"] = "advisory"
     languages: dict[str, str] = Field(default_factory=dict)  # lang code -> message
+    # PRD §8.2's other two channels. Empty when the broadcast was composed by
+    # the deterministic fan-out rather than generated: an SMS variant that is
+    # just the announcement truncated is not an SMS variant.
+    sms_short: dict[str, str] = Field(default_factory=dict)
+    pa_script: dict[str, str] = Field(default_factory=dict)
     approved_by: str
     intervention_id: Optional[str] = None
     sent_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
@@ -827,3 +839,154 @@ class TaskMessage(BaseModel):
     ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     event: Literal["dispatched", "updated"]
     task: Task
+
+
+# ---------------------------------------------------------------------------
+# AI layer (PRD §8, §11.3)
+#
+# One rule shapes every model here: **the AI proposes, a named human
+# executes.** A copilot tool that looks like it acts returns a
+# `CopilotProposal` — a described action carrying the exact request an
+# operator's Approve click will send — and a generated broadcast is a draft
+# until someone approves it. Both halves are written to the ledger, so the
+# record reads "the copilot proposed X, this person approved X" rather than
+# "X happened".
+# ---------------------------------------------------------------------------
+
+
+class AIStatus(BaseModel):
+    """GET /v1/ai/status — whether the layer is configured, and what runs
+    without it. An operator should never have to infer this from a 503."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    available: bool
+    model: str
+    reason: Optional[str] = None  # why not, when unavailable — names what to set
+    languages: list[str] = Field(default_factory=list)
+    capabilities: dict[str, bool] = Field(default_factory=dict)
+
+
+CopilotProposalKind = Literal["broadcast", "marshals", "intervention"]
+
+
+class CopilotProposal(BaseModel):
+    """Something the copilot wants an operator to do.
+
+    `endpoint` and `payload` are the literal request an Approve click sends —
+    the proposal is not a description of an action taken elsewhere, it *is*
+    the action, unsent. That is what makes "there is no autonomous execution
+    path" checkable rather than asserted.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    kind: CopilotProposalKind
+    zone_id: str
+    summary: str
+    endpoint: str
+    payload: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class CopilotMessage(BaseModel):
+    """POST /v1/copilot/message body. `history` is the prior turns of this
+    conversation — the API is stateless, so the client owns the thread."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message: str = Field(min_length=1)
+    zone_id: Optional[str] = None  # what the operator is looking at, if anything
+    history: list[dict[str, Any]] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Multilingual broadcast (PRD §8.2)
+# ---------------------------------------------------------------------------
+
+
+class BroadcastDraft(BaseModel):
+    """The structured output the model must return — PRD §8.2.
+
+    Structured rather than prose because the alternative is parsing eight
+    languages out of a paragraph, and because a schema is where "every
+    language, every channel, or it did not work" gets enforced.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    severity: Literal["info", "advisory", "urgent"]
+    languages: dict[str, str]  # lang code -> the announcement
+    sms_short: dict[str, str]  # <=160 chars per language, for the SMS/IVR fallback
+    pa_script: dict[str, str]  # phrasing tuned for a public-address system
+    rationale: str = ""  # why this wording, for the operator approving it
+
+
+class BroadcastDraftRequest(BaseModel):
+    """POST /v1/broadcast/draft — generate, do not send."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_ids: list[str] = Field(min_length=1)
+    intent: str = Field(min_length=1)  # what the operator wants people to do
+    severity: Literal["info", "advisory", "urgent"] = "advisory"
+
+
+class BroadcastSendRequest(BaseModel):
+    """POST /v1/broadcast — send an approved draft (PRD §11.3).
+
+    Splitting generation from sending is not a deviation for its own sake:
+    PRD §8.2 requires every generated broadcast to be operator-approved
+    before it goes out, and one endpoint that generates *and* sends has no
+    moment in which that approval can happen.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_ids: list[str] = Field(min_length=1)
+    severity: Literal["info", "advisory", "urgent"] = "advisory"
+    languages: dict[str, str] = Field(min_length=1)
+    sms_short: dict[str, str] = Field(default_factory=dict)
+    pa_script: dict[str, str] = Field(default_factory=dict)
+    approved_by: str = Field(min_length=1)
+    draft_id: Optional[str] = None  # links the sent broadcast to the draft in the ledger
+
+
+# ---------------------------------------------------------------------------
+# Incident normalisation and clustering (PRD §8.3)
+# ---------------------------------------------------------------------------
+
+
+class NormalisedReport(BaseModel):
+    """One free-text report, understood.
+
+    `source` is load-bearing. With no Anthropic credentials configured the
+    system still clusters — by zone and self-selected category, which is the
+    obvious baseline and a much blunter instrument. Every incident says which
+    one produced it, because "AI-clustered" and "grouped by dropdown" are very
+    different claims to make in a demo.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    category: IncidentCategory
+    severity: IncidentSeverity
+    dedup_key: str  # short slug for *what* is reported, e.g. "barricade-down-east-corridor"
+    entities: list[str] = Field(default_factory=list)  # landmarks and objects named
+    summary_en: str = ""
+    source: Literal["ai", "heuristic"] = "heuristic"
+
+
+class AfterActionReport(BaseModel):
+    """PRD §8.4. `markdown` is streamed to the client as it is generated; this
+    is the stored record once it is complete."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    subject: str  # an alert id, or "event" for the whole scenario
+    title: str
+    markdown: str
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    sim_t_min: float = 0.0

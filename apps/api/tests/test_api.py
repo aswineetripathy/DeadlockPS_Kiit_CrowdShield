@@ -460,3 +460,149 @@ def test_scrubbing_to_a_live_alert_also_offers_its_interventions(client):
                 assert msg["candidates_evaluated"] > 0
                 break
         assert "recommendation" in types
+
+
+# -- AI layer (PRD §8, §11.3) ------------------------------------------------
+#
+# The suite runs with no Anthropic credentials, which is the point of these:
+# the layer's *absence* is a first-class state the portal can read and every
+# endpoint reports honestly. Behaviour with a key is covered in
+# test_ai_layer.py against a fake client; what a fake cannot cover is stated
+# in docs/AI_LAYER.md.
+
+
+def test_ai_status_says_what_is_configured_and_what_still_works(client):
+    body = client.get("/v1/ai/status").json()
+    assert body["model"] == "claude-opus-5"
+    assert len(body["languages"]) == 8
+    if body["available"]:
+        assert body["reason"] is None
+    else:
+        assert "ANTHROPIC_API_KEY" in body["reason"]
+        assert body["capabilities"]["copilot"] is False
+    # Filing and clustering a report never depends on a key.
+    assert body["capabilities"]["incident_clustering"] is True
+
+
+def test_ai_endpoints_answer_503_with_a_reason_not_500(client):
+    """A missing key is a deployment state, not a fault. A control room that
+    reads "internal server error" will page somebody over an unset variable."""
+    if client.get("/v1/ai/status").json()["available"]:
+        pytest.skip("credentials are configured in this environment")
+
+    copilot = client.post("/v1/copilot/message", json={"message": "what's happening?"})
+    assert copilot.status_code == 503 and "ANTHROPIC_API_KEY" in copilot.json()["detail"]
+
+    draft = client.post("/v1/broadcast/draft", json={"zone_ids": ["Z05"], "intent": "move calmly"})
+    assert draft.status_code == 503
+
+    report = client.get("/v1/reports/after-action/event")
+    assert report.status_code == 503
+
+
+def test_filing_a_report_never_needs_the_ai_layer(client):
+    """The fallback that matters most: a citizen's report must not be lost
+    because a key is unset."""
+    client.post("/v1/sim/control", json={"action": "reset"})
+    created = client.post(
+        "/v1/incidents",
+        json={"zone_id": "Z05", "category": "crowd_surge", "raw_text": "very tight, people pushing"},
+    ).json()
+    assert created["normalised_by"] in ("ai", "heuristic")
+    assert created["cluster_id"] == "Z05:crowd_surge-east-corridor" or created["normalised_by"] == "ai"
+
+
+def test_repeated_reports_of_the_same_thing_collapse_over_http(client):
+    """PRD §8.3 end to end: twelve rows become one with a corroboration count,
+    even on the no-credentials path."""
+    client.post("/v1/sim/control", json={"action": "reset"})
+    before = len(client.get("/v1/incidents").json())
+    ids = set()
+    for _ in range(5):
+        body = {"zone_id": "Z06", "category": "crowd_surge", "raw_text": "cannot move"}
+        ids.add(client.post("/v1/incidents", json=body).json()["id"])
+
+    assert len(ids) == 1, "five reports of one thing should be one incident"
+    listed = client.get("/v1/incidents").json()
+    assert len(listed) == before + 1
+    assert next(i for i in listed if i["id"] in ids)["corroboration_count"] == 5
+
+
+def test_a_corroborated_surge_reaches_the_risk_engine_as_a_manual_source(client):
+    """PRD §8.3: the corroboration count "is itself a strong signal" and "gets
+    weighted into CRS as a manual-modality observation". This is that claim,
+    checked at the fused state rather than asserted.
+
+    Reports are filed over HTTP and the tick is advanced directly, because a
+    `seek` rewinds the whole replay — incidents included — which is correct
+    behaviour and would delete the reports before they could be fused."""
+    client.post("/v1/sim/control", json={"action": "reset"})
+    client.post("/v1/sim/control", json={"action": "seek", "t_min": 2.0})
+    for _ in range(4):
+        posted = client.post("/v1/incidents", json={"zone_id": "Z04", "category": "crowd_surge", "raw_text": "being pushed"})
+        assert posted.status_code == 200
+    assert posted.json()["corroboration_count"] == 4
+
+    pipeline = main_module.state.pipeline
+    result = pipeline.process_tick(main_module.state.engine.step())
+    z04 = next(z for z in result.zones if z.zone_id == "Z04")
+    assert "reports" in z04.sources, "a corroborated cluster should reach fusion as its own source"
+    assert z04.jostle_fraction > 0, "and should raise J, the one factor a crowd can report about itself"
+
+
+def test_a_broadcast_is_sent_with_content_never_with_a_prompt(client):
+    """PRD §8.2 requires operator approval between generation and send, so
+    this endpoint takes the approved text — including any edit made to it —
+    and there is no path that generates and sends in one step."""
+    client.post("/v1/sim/control", json={"action": "reset"})
+    body = {
+        "zone_ids": ["Z05"],
+        "severity": "advisory",
+        "languages": {"en": "Move toward the Assembly Ground gate.", "hi": "असेंबली ग्राउंड गेट की ओर बढ़ें।"},
+        "sms_short": {"en": "Move to Assembly Ground gate"},
+        "pa_script": {"en": "Please move toward the Assembly Ground gate"},
+        "approved_by": "operator:test",
+    }
+    sent = client.post("/v1/broadcast", json=body).json()
+    assert sent["approved_by"] == "operator:test"
+    assert set(sent["languages"]) == {"en", "hi"}
+    assert client.get("/v1/broadcasts").json()[0]["id"] == sent["id"]
+
+    audit = client.get("/v1/audit").json()
+    assert audit[-1]["event_type"] == "broadcast_sent"
+    assert audit[-1]["actor"] == "operator:test"
+    assert client.get("/v1/audit/verify").json()["intact"] is True
+
+
+def test_sending_a_broadcast_without_a_named_human_is_rejected(client):
+    body = {"zone_ids": ["Z05"], "languages": {"en": "Move calmly."}}
+    assert client.post("/v1/broadcast", json=body).status_code == 422
+    assert client.post("/v1/broadcast", json={**body, "approved_by": ""}).status_code == 422
+
+
+def test_a_broadcast_into_an_unknown_zone_is_422(client):
+    body = {"zone_ids": ["ZZZ"], "languages": {"en": "x"}, "approved_by": "operator:test"}
+    assert client.post("/v1/broadcast", json=body).status_code == 422
+
+
+def test_a_task_can_be_dispatched_into_a_zone_queue(client):
+    """What an approved copilot marshal proposal posts to — the same task
+    record as the named-marshal endpoint, unassigned."""
+    task = client.post(
+        "/v1/tasks", json={"zone_id": "Z05", "instruction": "Send 8 marshals to East Corridor", "urgency": "urgent"}
+    ).json()
+    assert task["marshal_id"] is None and task["status"] == "issued"
+    assert any(t["id"] == task["id"] for t in client.get("/v1/tasks", params={"zone": "Z05"}).json())
+
+
+def test_the_copilot_validates_its_inputs_before_reaching_the_model(client):
+    assert client.post("/v1/copilot/message", json={"message": ""}).status_code == 422
+    assert client.post("/v1/copilot/message", json={}).status_code == 422
+    body = {"message": "what's happening?", "zone_id": "ZZZ"}
+    assert client.post("/v1/copilot/message", json=body).status_code == 422
+
+
+def test_an_after_action_report_for_an_unknown_alert_is_404(client):
+    if not client.get("/v1/ai/status").json()["available"]:
+        pytest.skip("report generation needs credentials; the 503 path is covered above")
+    assert client.get("/v1/reports/after-action/nope").status_code == 404

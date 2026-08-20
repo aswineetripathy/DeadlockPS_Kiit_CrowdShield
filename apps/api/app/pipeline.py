@@ -52,12 +52,13 @@ from pathlib import Path
 
 from app.alerting import AlertEngine, AlertEvent
 from app.config import REPO_ROOT, Config
+from app.ai.copilot import ProposalStore
 from app.incidents import IncidentStore
 from app.interventions import InterventionEngine
 from app.ledger import Ledger
 from app.mesh import MeshAdapter
 from app.risk import RiskEngine
-from app.schemas import Observation, ZoneState
+from app.schemas import AfterActionReport, Observation, ZoneState
 from app.sim.engine import CTMEngine, ZoneTick
 from app.sim.mesh_swarm import MeshSwarm
 from app.sim.propagate import TwinPropagator
@@ -118,8 +119,16 @@ class Pipeline:
         # demo-rehearsal hygiene, not a stand-in for the PRD's 1-year ledger
         # retention policy.
         self.ledger = Ledger()
-        self.incidents = IncidentStore()
+        self.incidents = IncidentStore(cfg.ai.incidents)
         self.tasks = TaskStore()
+        # AI-layer state that belongs to *this replay* (PRD §8): what the
+        # copilot has put in front of an operator, and the reports written
+        # about what happened. Reset with everything else, for the same reason
+        # everything else is: a rehearsal that kept a proposal from a
+        # discarded timeline would be offering to act on a venue that no
+        # longer exists.
+        self.proposals = ProposalStore()
+        self.reports: dict[str, AfterActionReport] = {}
         # The counterfactual engine (PRD §7) keeps its own projector, so a
         # sweep can never leave the live forecast's scratch twin half-
         # reconfigured, and writes straight to the ledger — an approved
@@ -145,6 +154,8 @@ class Pipeline:
         self.incidents.reset()
         self.tasks.reset()
         self.interventions.reset()
+        self.proposals.reset()
+        self.reports.clear()
         for camera in self._cameras:
             camera.source.reset()
             camera.worker.reset()
@@ -158,6 +169,11 @@ class Pipeline:
         see the module docstring."""
         ts = ts or SIM_CLOCK_EPOCH + timedelta(seconds=self.engine.state.t_min * 60.0)
         observations = list(self.engine.to_observations(ticks))
+        # The manual lane (PRD §8.3): a corroborated cluster of citizen
+        # surge reports, through the same door as every calibrated sensor.
+        # Unconditional on `synthetic_lanes` — these are real reports from
+        # real people, not something this process synthesised.
+        observations += self.incidents.manual_observations(ts, self.engine.state.t_min)
 
         if self.cfg.sensing.synthetic_lanes:
             reports = self.mesh_swarm.generate(ticks, ts)

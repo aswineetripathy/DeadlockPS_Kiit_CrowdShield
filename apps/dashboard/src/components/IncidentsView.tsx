@@ -63,7 +63,10 @@ export function IncidentsView({
   return (
     <div className="mx-auto max-w-3xl overflow-y-auto p-6">
       <h1 className="mb-1 text-lg font-semibold text-white/90">Incidents</h1>
-      <p className="mb-6 text-sm text-white/50">Citizen and marshal reports, newest first.</p>
+      <p className="mb-6 text-sm text-white/50">
+        Citizen and marshal reports, newest first. Reports of the same thing in the same zone collapse into one
+        incident — the count is the corroboration, and it is a signal in its own right.
+      </p>
 
       {incidents.length === 0 && <div className="rounded border border-white/10 p-6 text-center text-sm text-white/30">No reports yet</div>}
 
@@ -80,14 +83,47 @@ export function IncidentsView({
                     {STATUS_LABEL[incident.status]}
                   </span>
                   <span className="text-sm font-medium text-white/90">{CATEGORY_LABEL[incident.category] ?? incident.category}</span>
+                  {incident.corroboration_count > 1 && (
+                    // PRD §8.3's whole point: an operator staring at twelve
+                    // identical rows learns less than one row that says twelve
+                    // people are reporting it. Collapsing without showing the
+                    // count would throw away the signal it collapsed for.
+                    <span
+                      className="rounded bg-[#f2994a]/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-[#f2994a]"
+                      title="Independent reports of the same thing in the same zone"
+                    >
+                      ×{incident.corroboration_count} reporting
+                    </span>
+                  )}
                   <button onClick={() => onSelectZone(incident.zone_id)} className="font-mono text-xs text-white/40 hover:text-white/70 hover:underline">
                     {incident.zone_id} · {names[incident.zone_id] ?? ""}
                   </button>
                 </div>
-                {incident.raw_text && <p className="mt-1 text-xs text-white/60">{incident.raw_text}</p>}
-                <div className="mt-1 text-[11px] text-white/30">
-                  {incident.reported_by_role === "marshal" ? "Marshal" : "Citizen"} report ·{" "}
-                  {new Date(incident.reported_at).toLocaleTimeString()}
+                {(incident.summary || incident.raw_text) && (
+                  <p className="mt-1 text-xs text-white/60">{incident.summary || incident.raw_text}</p>
+                )}
+                <div className="mt-1 flex flex-wrap items-center gap-x-2 text-[11px] text-white/30">
+                  <span>
+                    {incident.reported_by_role === "marshal" ? "Marshal" : "Citizen"} report ·{" "}
+                    {new Date(incident.reported_at).toLocaleTimeString()}
+                  </span>
+                  {incident.normalised_by && (
+                    // "AI-clustered" and "grouped by zone and dropdown" are
+                    // different claims, and a demo should not let a viewer
+                    // guess which one produced the row they are looking at.
+                    <span
+                      className="font-mono"
+                      title={
+                        incident.normalised_by === "ai"
+                          ? "Claude read the report text and produced the key these were grouped by"
+                          : "Grouped by zone and the category the reporter selected — no AI layer configured"
+                      }
+                      style={{ color: incident.normalised_by === "ai" ? "#bb6bd9" : "#ffffff40" }}
+                    >
+                      · {incident.normalised_by === "ai" ? "AI-clustered" : "clustered by zone + category"}
+                    </span>
+                  )}
+                  {incident.entities.length > 0 && <span>· {incident.entities.join(", ")}</span>}
                 </div>
               </div>
               <div className="flex shrink-0 gap-1">

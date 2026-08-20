@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
+import { BroadcastComposer } from "./BroadcastComposer";
+import { CopilotPanel } from "./CopilotPanel";
 import { LiveFeed } from "./LiveFeed";
 import { MapLayerToggle } from "./MapLayerToggle";
 import { DEFAULT_MAP_LAYERS, MapView } from "./MapView";
@@ -7,7 +9,15 @@ import { RiskBoard } from "./RiskBoard";
 import { ZoneDrillDown, type CurveOverlay } from "./ZoneDrillDown";
 import type { FeedEntry } from "../hooks/useLiveStream";
 import { api } from "../lib/api";
-import type { AppliedIntervention, Recommendation, RecommendationSet, TwinVenue, ZoneState } from "../types";
+import type {
+  AIStatus,
+  AppliedIntervention,
+  CopilotProposal,
+  Recommendation,
+  RecommendationSet,
+  TwinVenue,
+  ZoneState,
+} from "../types";
 
 // PRD §2.3 puts production auth and RBAC out of scope; the demo runs as one
 // seeded control-room operator. The identity still travels with every
@@ -20,6 +30,7 @@ const APPLIED_POLL_MS = 4000;
 interface Props {
   twin: TwinVenue;
   zones: Record<string, ZoneState>;
+  aiStatus: AIStatus | null;
   feed: FeedEntry[];
   incidentSeq: number;
   recommendations: Record<string, RecommendationSet>;
@@ -38,6 +49,7 @@ interface Props {
 export function CommandView({
   twin,
   zones,
+  aiStatus,
   feed,
   incidentSeq,
   recommendations,
@@ -53,6 +65,10 @@ export function CommandView({
   const [sweeping, setSweeping] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [manualSets, setManualSets] = useState<Record<string, RecommendationSet>>({});
+  // The composer takes over the drill-down pane rather than opening over the
+  // map: eight languages across three channels needs the room, and PRD §9.3
+  // principle 5 is that nothing modal covers a live venue.
+  const [composing, setComposing] = useState<string | null>(null);
 
   // Applied interventions are polled rather than pushed: the record's
   // observed curve accrues over the fifteen minutes *after* approval, so the
@@ -130,7 +146,18 @@ export function CommandView({
             <MapLayerToggle layers={layers} onChange={setLayers} />
           </div>
           <div className="h-72 shrink-0 border-t border-white/10 bg-[#0e141b]">
-            <ZoneDrillDown twin={twin} zoneId={selectedZoneId} zones={zones} overlay={overlay} simTMin={simTMin} />
+            {composing ? (
+              <BroadcastComposer
+                twin={twin}
+                status={aiStatus}
+                zoneId={composing}
+                operator={OPERATOR}
+                onClose={() => setComposing(null)}
+                onSent={() => setError(null)}
+              />
+            ) : (
+              <ZoneDrillDown twin={twin} zoneId={selectedZoneId} zones={zones} overlay={overlay} simTMin={simTMin} />
+            )}
           </div>
         </main>
         <aside className="flex w-96 shrink-0 flex-col border-l border-white/10 bg-[#0e141b]">
@@ -160,6 +187,18 @@ export function CommandView({
             onApprove={approve}
             onDismiss={() => {}}
             onRefresh={runSweep}
+            onAnnounce={selectedZoneId ? () => setComposing(selectedZoneId) : undefined}
+          />
+          <CopilotPanel
+            status={aiStatus}
+            selectedZoneId={selectedZoneId}
+            operator={OPERATOR}
+            onApproved={(proposal: CopilotProposal) => {
+              // A broadcast proposal approves into a *draft*; PRD §8.2 puts
+              // an operator between generation and the crowd, so the composer
+              // opens rather than anything being sent.
+              if (proposal.kind === "broadcast") setComposing(proposal.zone_id);
+            }}
           />
         </aside>
       </div>

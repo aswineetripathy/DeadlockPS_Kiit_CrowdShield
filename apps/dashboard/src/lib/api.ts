@@ -1,6 +1,9 @@
 import type {
+  AfterActionReport,
+  AIStatus,
   Alert,
   AppliedIntervention,
+  BroadcastDraft,
   AuditEntry,
   Broadcast,
   Incident,
@@ -97,6 +100,55 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ status }),
     }).then((r) => json<Task>(r)),
+
+  // AI layer (PRD §8). The copilot turn is a POST that streams, so it is not
+  // reachable through `EventSource` — the caller reads the body with
+  // `readSSE` from ../lib/sse.
+  getAIStatus: () => fetch(`${BASE}/v1/ai/status`).then((r) => json<AIStatus>(r)),
+  copilotMessage: (
+    body: { message: string; zone_id?: string | null; history: { role: string; content: string }[] },
+    signal?: AbortSignal,
+  ) =>
+    fetch(`${BASE}/v1/copilot/message`, {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "text/event-stream" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+
+  draftBroadcast: (body: { zone_ids: string[]; intent: string; severity?: string }) =>
+    fetch(`${BASE}/v1/broadcast/draft`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((r) => json<BroadcastDraft>(r)),
+  sendBroadcast: (body: {
+    zone_ids: string[];
+    severity: string;
+    languages: Record<string, string>;
+    sms_short?: Record<string, string>;
+    pa_script?: Record<string, string>;
+    approved_by: string;
+  }) =>
+    fetch(`${BASE}/v1/broadcast`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((r) => json<Broadcast>(r)),
+
+  getReports: () => fetch(`${BASE}/v1/reports`).then((r) => json<AfterActionReport[]>(r)),
+  afterActionReport: (subject: string, signal?: AbortSignal) =>
+    fetch(`${BASE}/v1/reports/after-action/${subject}`, { signal }),
+
+  /** Approve a copilot proposal by sending the request it carries. The
+   * proposal *is* the request, so there is no second code path in which an
+   * approved action could mean something other than what was proposed. */
+  approveProposal: (proposal: { endpoint: string; payload: Record<string, unknown> }, extra: Record<string, unknown> = {}) =>
+    fetch(`${BASE}${proposal.endpoint}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...proposal.payload, ...extra }),
+    }).then((r) => json<unknown>(r)),
 
   getSafeRoute: (fromZone: string, to = "EXIT") =>
     fetch(`${BASE}/v1/routes/safe?from=${fromZone}&to=${to}`).then((r) => json<SafeRoute>(r)),

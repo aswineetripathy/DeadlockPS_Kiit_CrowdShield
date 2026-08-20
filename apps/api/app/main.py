@@ -28,21 +28,35 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.alerting import AlertEvent
 from app.config import Config, get_config
 from app.interventions import describe
 from app.pipeline import Pipeline
+from app.ai import broadcast as ai_broadcast
+from app.ai import reports as ai_reports
+from app.ai.brief import venue_brief
+from app.ai.client import AIClient, AIUnavailable
+from app.ai.copilot import Copilot, sse
+from app.ai.tools import CopilotContext
 from app.routing import NoRoute, safe_route
 from app.schemas import (
     ActionMessage,
+    AfterActionReport,
+    AIStatus,
     Alert,
     AlertMessage,
     AppliedIntervention,
     AuditEntry,
     Broadcast,
+    BroadcastDraft,
+    BroadcastDraftRequest,
     BroadcastMessage,
+    BroadcastSendRequest,
+    CopilotMessage,
+    CopilotProposal,
     ForecastPoint,
     Incident,
     IncidentCreate,
@@ -207,6 +221,8 @@ class App:
     pipeline: Pipeline
     manager: ConnectionManager
     sim: SimController
+    ai: AIClient
+    copilot: Copilot
 
 
 state = App()
@@ -221,8 +237,14 @@ async def lifespan(app: FastAPI):
     state.pipeline = Pipeline(state.twin, state.engine, state.cfg)
     state.manager = ConnectionManager()
     state.sim = SimController(state.engine, state.pipeline, state.manager)
+    state.ai = AIClient(state.cfg.ai, system=venue_brief(state.twin, state.cfg))
+    state.copilot = Copilot(state.ai, state.pipeline.proposals)
     logger.info("Loaded %s", state.twin.summary())
     logger.info("Loaded scenario '%s'", scenario.name)
+    if state.ai.available:
+        logger.info("AI layer ready — %s", state.cfg.ai.model)
+    else:
+        logger.warning("AI layer disabled — %s", state.ai.unavailable_reason)
 
     task = asyncio.create_task(_tick_loop())
     yield
@@ -470,9 +492,20 @@ async def patch_alert(alert_id: str, patch: AlertPatch) -> Alert:
 
 @app.post("/v1/incidents", response_model=Incident)
 async def post_incident(body: IncidentCreate) -> Incident:
+    """File a report (PRD §10.1) and fold it into an incident (PRD §8.3).
+
+    Never requires the AI layer. With credentials the model reads the free
+    text — in any of eight languages — and produces the dedup key that lets
+    "fence is down" and its Hindi equivalent land on the same incident;
+    without them the report clusters by zone and self-selected category
+    instead. Both paths return an `Incident` whose `normalised_by` says which
+    one ran, and the returned incident may be one the caller has seen before,
+    with its corroboration count raised.
+    """
     if body.zone_id not in state.pipeline.store.zone_ids:
         raise HTTPException(422, f"Unknown zone_id '{body.zone_id}'")
-    incident = state.pipeline.incidents.create(body)
+    normalised = await ai_reports.normalise(state.ai, body, state.twin.zone(body.zone_id).name)
+    incident = state.pipeline.incidents.create(body, normalised, sim_t_min=state.engine.state.t_min)
     await state.manager.broadcast(IncidentMessage(incident=incident))
     return incident
 
@@ -551,10 +584,44 @@ async def apply_intervention(req: ApplyRequest) -> AppliedIntervention:
     for task in tasks:
         await state.manager.broadcast(TaskMessage(event="dispatched", task=task))
     if broadcast is not None:
+        await _translate_broadcast(broadcast, req.zone_id)
         await state.manager.broadcast(BroadcastMessage(broadcast=broadcast))
     # The venue the previous options were enumerated against no longer exists.
     await _push_recommendations(req.zone_id)
     return intervention
+
+
+async def _translate_broadcast(broadcast: Broadcast, zone_id: str) -> None:
+    """Fill an approved intervention's broadcast out into eight languages.
+
+    The fan-out composes its announcement synchronously, inside the apply
+    path, in the operator's own language — that has to work with no
+    credentials, so it cannot be a model call. This upgrades the same record
+    in place when the AI layer is there, which is the whole difference PRD
+    §8.2 makes to it: same broadcast, eight languages and three channels
+    instead of one and one. A failure here leaves the English announcement
+    intact rather than losing it.
+    """
+    if not state.ai.available:
+        return
+    intent = broadcast.languages.get("en", "")
+    try:
+        draft = await ai_broadcast.generate(
+            state.ai, state.twin, state.cfg,
+            zone_ids=broadcast.zone_ids, intent=intent, severity=broadcast.severity,
+            situation=_situation(zone_id),
+        )
+    except (AIUnavailable, Exception) as exc:  # noqa: BLE001 - never lose the broadcast over this
+        logger.warning("broadcast translation failed, keeping the composed English: %s", exc)
+        return
+    broadcast.languages = draft.languages
+    broadcast.sms_short = draft.sms_short
+    broadcast.pa_script = draft.pa_script
+    state.pipeline.ledger.append(
+        actor="system",
+        event_type="broadcast_translated",
+        payload={"broadcast_id": broadcast.id, "languages": sorted(draft.languages)},
+    )
 
 
 @app.get("/v1/interventions", response_model=list[AppliedIntervention])
@@ -635,6 +702,25 @@ def list_tasks(marshal: str | None = None, zone: str | None = None) -> list[Task
     return state.pipeline.tasks.list(marshal_id=marshal, zone_id=zone)
 
 
+@app.post("/v1/tasks", response_model=Task)
+async def dispatch_zone_task(body: TaskCreate) -> Task:
+    """Dispatch into a zone's queue, unassigned (PRD §11.2's task model with
+    the roster deferred to Phase 7 — see app/tasks.py). This is what an
+    approved copilot marshal proposal posts to; `POST /v1/marshals/{id}/tasks`
+    is the same thing addressed to a named person."""
+    _require_zone(body.zone_id, 422)
+    task = state.pipeline.tasks.dispatch(
+        zone_id=body.zone_id, instruction=body.instruction, reason=body.reason, urgency=body.urgency
+    )
+    state.pipeline.ledger.append(
+        actor="operator",
+        event_type="task_dispatched",
+        payload={"task_id": task.id, "marshal_id": None, "zone_id": task.zone_id, "instruction": task.instruction},
+    )
+    await state.manager.broadcast(TaskMessage(event="dispatched", task=task))
+    return task
+
+
 @app.post("/v1/marshals/{marshal_id}/tasks", response_model=Task)
 async def dispatch_task(marshal_id: str, body: TaskCreate) -> Task:
     _require_zone(body.zone_id, 422)
@@ -687,6 +773,408 @@ def get_safe_route(
         return safe_route(state.twin, state.pipeline.store.latest, from_zone, to, state.cfg)
     except NoRoute as exc:
         raise HTTPException(409, str(exc)) from exc
+
+
+# ---------------------------------------------------------------------------
+# AI layer (PRD §8, §11.3)
+#
+# Every endpoint here answers 503 with a reason an operator can act on when no
+# credentials are configured, rather than 500. A missing key is a deployment
+# state, not a fault, and a control room that reads "internal server error"
+# will page somebody at 2 a.m. over an unset environment variable.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/ai/status", response_model=AIStatus)
+def ai_status() -> AIStatus:
+    """Whether the AI layer is configured, and what still works without it —
+    so the portal can say so plainly instead of making an operator infer it
+    from a failed request."""
+    available = state.ai.available
+    return AIStatus(
+        available=available,
+        model=state.cfg.ai.model,
+        reason=state.ai.unavailable_reason,
+        languages=list(state.cfg.ai.languages),
+        capabilities={
+            "copilot": available,
+            "broadcast_generation": available,
+            "incident_normalisation": available,
+            "after_action_report": available,
+            # Reports still cluster with no AI — by zone and self-selected
+            # category. Cruder, labelled as such on every incident, and the
+            # reason filing a report never depends on a key being present.
+            "incident_clustering": True,
+        },
+    )
+
+
+def _require_ai() -> None:
+    reason = state.ai.unavailable_reason
+    if reason is not None:
+        raise HTTPException(503, f"AI layer unavailable: {reason}")
+
+
+class _LiveContext(CopilotContext):
+    """The copilot's window onto the running system.
+
+    Everything goes through `run_locked`, which is not paranoia: a
+    counterfactual seeded from a venue caught mid-tick, or a zone read while
+    the tick loop is halfway through committing it, would give the copilot a
+    picture no operator is looking at — and it would be the copilot's numbers
+    that were wrong, not the dashboard's.
+    """
+
+    async def zone_state(self, zone_id: str) -> dict:
+        if zone_id not in state.pipeline.store.latest:
+            return {"error": f"unknown zone '{zone_id}'", "known_zones": sorted(state.pipeline.store.zone_ids)}
+        zone = state.pipeline.store.latest[zone_id]
+        forecast = state.pipeline.risk.forecast_for(zone_id)
+        return {
+            "zone_id": zone_id,
+            "name": state.twin.zone(zone_id).name,
+            "sim_t_min": round(state.engine.state.t_min, 2),
+            **zone.model_dump(mode="json", exclude={"ts"}),
+            "forecast_peak_crs": round(forecast.peak_crs, 1) if forecast else None,
+            "forecast_ttc_min": forecast.ttc_min if forecast else None,
+        }
+
+    async def venue_summary(self) -> dict:
+        zones = sorted(state.pipeline.store.latest.values(), key=lambda z: z.crs, reverse=True)
+        return {
+            "sim_t_min": round(state.engine.state.t_min, 2),
+            "scenario": state.sim.scenario_name,
+            "total_occupancy": sum(z.occupancy for z in zones),
+            "zones": [
+                {
+                    "zone_id": z.zone_id,
+                    "name": state.twin.zone(z.zone_id).name,
+                    "crs": round(z.crs, 1),
+                    "level": z.level,
+                    "density": round(z.density, 3),
+                    "ttc_min": z.ttc_min,
+                    "confidence": round(z.confidence, 3),
+                    "sources": z.sources,
+                }
+                for z in zones
+            ],
+            "open_alerts": [
+                {"zone_id": a.zone_id, "level": a.level, "crs": round(a.crs, 1), "basis": a.basis,
+                 "ttc_min": a.ttc_min, "corroborated_by": a.corroborated_by, "drivers": a.drivers}
+                for a in state.pipeline.alerts.active
+            ],
+            "applied_interventions": [
+                {"zone_id": i.zone_id, "at_sim_min": i.approved_at_sim_min,
+                 "actions": [a.label for a in i.actions], "approved_by": i.approved_by}
+                for i in state.pipeline.interventions.store.list()
+            ],
+        }
+
+    async def zone_history(self, zone_id: str, window: str) -> dict:
+        if zone_id not in state.pipeline.store.latest:
+            return {"error": f"unknown zone '{zone_id}'"}
+        try:
+            seconds = _parse_window(window)
+        except HTTPException:
+            seconds = 600.0
+        n = state.pipeline.store.ticks_for_window(seconds)
+        history = state.pipeline.store.history_window(zone_id, n=n)
+        if not history:
+            return {"zone_id": zone_id, "window": window, "samples": [], "note": "no history yet"}
+        # Thinned to about twenty points: the model needs the shape of the
+        # curve, not four hundred samples of it.
+        step = max(1, len(history) // 20)
+        return {
+            "zone_id": zone_id,
+            "window": window,
+            "peak_crs": round(max(h.crs for h in history), 1),
+            "first_crs": round(history[0].crs, 1),
+            "last_crs": round(history[-1].crs, 1),
+            "samples": [
+                {"crs": round(h.crs, 1), "density": round(h.density, 3),
+                 "pressure": round(h.pressure, 4), "occupancy": h.occupancy}
+                for h in history[::step]
+            ],
+        }
+
+    async def counterfactual(self, zone_id: str, actions: list) -> dict:
+        if zone_id not in state.pipeline.store.latest:
+            return {"error": f"unknown zone '{zone_id}'"}
+        try:
+            parsed = [InterventionAction(**a) for a in actions]
+            _validate_actions(parsed)
+        except HTTPException as exc:
+            return {"error": exc.detail}
+        except Exception as exc:  # noqa: BLE001 - malformed model output is a tool error, not a 500
+            return {"error": f"could not read the action set: {exc}"}
+        outcome = await state.sim.run_locked(state.pipeline.interventions.simulate, zone_id, parsed)
+        return outcome.model_dump(mode="json", exclude={"baseline": {"trajectory"}, "projected": {"trajectory"}})
+
+    async def propose_broadcast(self, zone_id: str, intent: str, languages: list[str]) -> CopilotProposal:
+        name = state.twin.zone(zone_id).name if zone_id in state.twin.zones else zone_id
+        proposal = CopilotProposal(
+            kind="broadcast",
+            zone_id=zone_id,
+            summary=f"Announce to {name}: {intent}",
+            endpoint="/v1/broadcast/draft",
+            payload={"zone_ids": [zone_id], "intent": intent,
+                     "severity": "urgent" if _is_alerting(zone_id) else "advisory"},
+        )
+        return _record_proposal(proposal)
+
+    async def propose_marshals(self, zone_id: str, count: int) -> CopilotProposal:
+        name = state.twin.zone(zone_id).name if zone_id in state.twin.zones else zone_id
+        proposal = CopilotProposal(
+            kind="marshals",
+            zone_id=zone_id,
+            summary=f"Send {count} marshals to {name}",
+            endpoint="/v1/tasks",
+            payload={"zone_id": zone_id, "instruction": f"Send {count} marshals to {name}",
+                     "reason": "Proposed by the Command copilot", "urgency": "urgent"},
+        )
+        return _record_proposal(proposal)
+
+
+def _is_alerting(zone_id: str) -> bool:
+    return any(a.zone_id == zone_id for a in state.pipeline.alerts.active)
+
+
+def _record_proposal(proposal: CopilotProposal) -> CopilotProposal:
+    """Store it and chain it. The ledger's job here is to make the two halves
+    of PRD §8.1's approval gate legible after the fact: a `copilot_proposed`
+    entry followed by whatever the operator did, or did not do, about it."""
+    state.pipeline.proposals.add(proposal)
+    state.pipeline.ledger.append(
+        actor="copilot",
+        event_type="copilot_proposed",
+        payload={"proposal_id": proposal.id, "kind": proposal.kind,
+                 "zone_id": proposal.zone_id, "summary": proposal.summary},
+    )
+    return proposal
+
+
+@app.post("/v1/copilot/message")
+async def copilot_message(body: CopilotMessage) -> StreamingResponse:
+    """One copilot turn, streamed as Server-Sent Events (PRD §11.3).
+
+    Event types: `text` and `thinking` deltas, `tool_use` and `tool_result`
+    for the visible trace, `proposal` when the copilot asks for something to
+    be approved, `done` with token usage, `error`. The trace is not
+    decoration — PRD §17's R6 is "copilot hallucinates metrics", and the
+    mitigation is a prompt rule *plus* an audience able to watch it read real
+    state.
+    """
+    # Validation first: a malformed request is malformed whether or not the
+    # AI layer happens to be configured, and answering it 503 would send an
+    # operator hunting for a missing key over a typo'd zone id.
+    if body.zone_id is not None:
+        _require_zone(body.zone_id, 422)
+    _require_ai()
+    situation = _situation(body.zone_id)
+    proposals = state.pipeline.proposals
+
+    async def frames():
+        async for event in state.copilot.stream(body, _LiveContext(), situation=situation):
+            yield sse(event, proposals)
+
+    return StreamingResponse(
+        frames(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _situation(zone_id: str | None) -> str:
+    """The volatile half of the prompt — passed as a separate system block
+    *after* the cached venue brief so it cannot invalidate the cache."""
+    parts = [
+        f"Scenario clock: t = {state.engine.state.t_min:.1f} min of "
+        f"{state.engine.scenario.duration_min:.0f} ({state.sim.status_message().state}).",
+    ]
+    if zone_id:
+        parts.append(f"The operator currently has {state.twin.zone(zone_id).name} ({zone_id}) open on screen.")
+    alerts = state.pipeline.alerts.active
+    if alerts:
+        parts.append(
+            "Open alerts: "
+            + "; ".join(f"{a.zone_id} {a.level} CRS {a.crs:.0f}" for a in sorted(alerts, key=lambda a: -a.crs))
+            + ". Fetch the details before discussing them."
+        )
+    else:
+        parts.append("No alerts are open.")
+    return " ".join(parts)
+
+
+@app.get("/v1/copilot/proposals", response_model=list[CopilotProposal])
+def list_proposals() -> list[CopilotProposal]:
+    return state.pipeline.proposals.list()
+
+
+# ---------------------------------------------------------------------------
+# Multilingual broadcast (PRD §8.2, §11.3)
+#
+# Two endpoints, not the one PRD §11.3 lists, because §8.2 requires every
+# generated broadcast to be operator-approved before send and a single
+# generate-and-send call has no moment where that approval fits.
+# ---------------------------------------------------------------------------
+
+
+@app.post("/v1/broadcast/draft", response_model=BroadcastDraft)
+async def draft_broadcast(body: BroadcastDraftRequest) -> BroadcastDraft:
+    """Generate a multilingual announcement. Sends nothing."""
+    for zone_id in body.zone_ids:
+        _require_zone(zone_id, 422)
+    _require_ai()
+    try:
+        draft = await ai_broadcast.generate(
+            state.ai, state.twin, state.cfg,
+            zone_ids=body.zone_ids, intent=body.intent, severity=body.severity,
+            situation=_situation(body.zone_ids[0]),
+        )
+    except AIUnavailable as exc:
+        raise HTTPException(503, str(exc)) from exc
+    state.pipeline.ledger.append(
+        actor="system",
+        event_type="broadcast_drafted",
+        payload={"zone_ids": body.zone_ids, "severity": draft.severity,
+                 "languages": sorted(draft.languages), "intent": body.intent},
+    )
+    return draft
+
+
+@app.post("/v1/broadcast", response_model=Broadcast)
+async def send_broadcast(body: BroadcastSendRequest) -> Broadcast:
+    """Send an approved announcement (PRD §11.3).
+
+    Takes the *content*, not a prompt: whatever an operator approved on screen
+    is exactly what goes out, including any edit they made to it. There is no
+    path here that generates and sends in one step.
+    """
+    for zone_id in body.zone_ids:
+        _require_zone(zone_id, 422)
+    occupancy = sum(state.pipeline.store.latest[z].occupancy for z in body.zone_ids)
+    broadcast = Broadcast(
+        zone_ids=body.zone_ids,
+        severity=body.severity,
+        languages=body.languages,
+        sms_short=body.sms_short,
+        pa_script=body.pa_script,
+        approved_by=body.approved_by,
+        recipients_est=int(occupancy * state.cfg.mesh.penetration),
+    )
+    state.pipeline.interventions.broadcasts.append(broadcast)
+    state.pipeline.ledger.append(
+        actor=body.approved_by,
+        event_type="broadcast_sent",
+        payload={"broadcast_id": broadcast.id, "zone_ids": broadcast.zone_ids,
+                 "severity": broadcast.severity, "languages": sorted(broadcast.languages),
+                 "draft_id": body.draft_id, "recipients_est": broadcast.recipients_est},
+    )
+    logger.info("BROADCAST %s by %s — %d languages, ~%d devices",
+                ",".join(broadcast.zone_ids), body.approved_by, len(broadcast.languages), broadcast.recipients_est)
+    await state.manager.broadcast(BroadcastMessage(broadcast=broadcast))
+    return broadcast
+
+
+# ---------------------------------------------------------------------------
+# After-action report (PRD §8.4, §11.3)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/reports/after-action/{incident_id}")
+async def after_action_report(incident_id: str) -> StreamingResponse:
+    """Generate an after-action report, streamed as plain text (PRD §8.4).
+
+    `incident_id` is an **alert id** — an alert is what "an incident" means
+    operationally: one zone's escalation, with a beginning, a set of drivers,
+    the decisions taken about it and an end. The literal `event` generates the
+    report for the whole scenario, which is what §8.4's content list actually
+    describes. Both are accepted because both are useful and the PRD's path
+    parameter names only the first.
+    """
+    data = _report_data(incident_id)
+    if data is None:
+        raise HTTPException(404, f"Unknown alert '{incident_id}' — pass an alert id, or 'event'")
+    _require_ai()
+    subject = "the whole event" if incident_id == "event" else f"the incident at {data.get('zone_name', incident_id)}"
+    title = ai_reports.report_title(incident_id, data)
+    sim_t_min = round(state.engine.state.t_min, 2)
+
+    async def chunks():
+        collected: list[str] = []
+        try:
+            async for chunk in ai_reports.stream_report(state.ai, subject, data):
+                collected.append(chunk)
+                yield chunk
+        except AIUnavailable as exc:
+            yield "\n\n> Report generation stopped: " + str(exc) + "\n"
+            return
+        report = AfterActionReport(subject=incident_id, title=title, markdown="".join(collected), sim_t_min=sim_t_min)
+        state.pipeline.reports[incident_id] = report
+        state.pipeline.ledger.append(
+            actor="system",
+            event_type="report_generated",
+            payload={"report_id": report.id, "subject": incident_id, "chars": len(report.markdown)},
+        )
+
+    return StreamingResponse(chunks(), media_type="text/markdown; charset=utf-8",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/v1/reports", response_model=list[AfterActionReport])
+def list_reports() -> list[AfterActionReport]:
+    return sorted(state.pipeline.reports.values(), key=lambda r: r.generated_at, reverse=True)
+
+
+def _report_data(subject: str) -> dict | None:
+    """Everything the report is allowed to be written from.
+
+    Assembled here rather than fetched by the model, because a report is not a
+    conversation: it must be reproducible from a fixed record, and every
+    figure in it must be one the system actually measured.
+    """
+    pipeline = state.pipeline
+    alerts = pipeline.alerts.all_alerts()
+    if subject != "event":
+        alert = next((a for a in alerts if a.id == subject), None)
+        if alert is None:
+            return None
+        alerts = [alert]
+        zone_ids = [alert.zone_id]
+    else:
+        zone_ids = sorted({a.zone_id for a in alerts}) or list(pipeline.store.zone_ids)
+
+    interventions = [i for i in pipeline.interventions.store.list() if subject == "event" or i.zone_id in zone_ids]
+    return {
+        "scenario": state.sim.scenario_name,
+        "sim_t_min_now": round(state.engine.state.t_min, 2),
+        "duration_min": state.engine.scenario.duration_min,
+        "zone_name": state.twin.zone(zone_ids[0]).name if zone_ids else None,
+        "zone_id": zone_ids[0] if zone_ids else None,
+        "alerts": [a.model_dump(mode="json") for a in alerts],
+        "zones_now": [
+            state.pipeline.store.latest[z].model_dump(mode="json", exclude={"ts"})
+            for z in zone_ids if z in pipeline.store.latest
+        ],
+        "interventions": [
+            {
+                **i.model_dump(mode="json", exclude={"baseline": {"trajectory"}, "predicted": {"trajectory"},
+                                                     "actual": True}),
+                "actual_samples": [p.model_dump(mode="json") for p in i.actual[::5]],
+            }
+            for i in interventions
+        ],
+        "incident_clusters": pipeline.incidents.clusters(),
+        "incidents": [i.model_dump(mode="json") for i in pipeline.incidents.list()],
+        "broadcasts": [b.model_dump(mode="json") for b in pipeline.interventions.broadcasts],
+        "privacy": {
+            "k_anonymity": state.cfg.privacy.k_anonymity,
+            "dp_epsilon": state.cfg.privacy.dp_epsilon,
+            "suppressed_zones": pipeline.mesh_adapter.status.suppressed_zones,
+        },
+        "ledger_entries": len(pipeline.ledger.entries),
+        "ledger_intact": pipeline.ledger.verify()[0],
+    }
 
 
 # ---------------------------------------------------------------------------

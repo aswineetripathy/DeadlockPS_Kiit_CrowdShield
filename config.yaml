@@ -158,6 +158,41 @@ interventions: # PRD §7 — the counterfactual engine
     DEPLOY_MARSHALS: 0.25
     BROADCAST: 0.05
 
+ai: # PRD §8 — the AI layer
+  # One model everywhere, per PRD §8. Cost is controlled with `effort` at each
+  # call site rather than by switching to a weaker model: a translation into a
+  # fixed structure does not need the reasoning a live incident does, but it
+  # should not be answered by a different mind either.
+  model: claude-opus-5
+  effort: # low | medium | high | xhigh | max
+    copilot: high # reasoning about a live incident against real tool output
+    broadcast: low # rendering a decided message into eight languages
+    incident: low # normalising one short, panicked sentence
+    report: high # the after-action document — analysis, not transcription
+  max_tokens:
+    copilot: 16000
+    broadcast: 8000
+    incident: 2000
+    report: 32000 # streamed, so a large ceiling costs nothing until it is used
+  copilot_max_iterations: 12 # tool-call rounds before the runner gives up
+
+  # PRD §8.2. Order is fixed and sorted-stable so the system prompt (and its
+  # cache prefix) does not change between calls.
+  languages: [bn, en, hi, kn, mr, or, ta, te]
+
+  incidents: # PRD §8.3 — clustering, and what a corroborated cluster is worth
+    cluster_window_minutes: 10 # simulated time a cluster stays open for new reports
+    min_reports_for_signal: 3 # corroboration before reports reach the risk engine at all
+    # PRD §8.3's own worked example — "twelve reports ... collapse into one
+    # incident with corroboration count 12" — used as the full-scale point for
+    # the jostle fraction a cluster contributes.
+    reports_for_full_jostle: 12
+    # A crowd reporting on itself is a real signal and a noisy one: no
+    # calibration, no coverage guarantee, and trivially gameable by a dozen
+    # people with phones. Weighted well below a camera or the twin.
+    confidence: 0.5
+    coverage: 0.35
+
 simulation:
   tick_seconds: 2
   horizon_minutes: 15 # CTM forward-propagation horizon (PRD §6.5, estimator 2)

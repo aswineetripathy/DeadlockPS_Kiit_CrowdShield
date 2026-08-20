@@ -6,11 +6,19 @@ Season 3, Round 2. Full product spec, phase plan, and design rationale:
 
 ## Status
 
-**Phases 0–5 complete** — foundations, digital twin & crowd simulator, the
+**Phases 0–6 complete** — foundations, digital twin & crowd simulator, the
 risk engine with alerting, multi-modal sensing & fusion, the command portal,
-and the counterfactual intervention engine. Phases 6–8 (AI layer, Companion
-completion, deliverables) are not started — see the phase plan in the PRD for
-what's next.
+the counterfactual intervention engine, and the AI layer. Phases 7–8
+(Companion completion & privacy hardening, deliverables) are not started —
+see the phase plan in the PRD for what's next.
+
+The AI layer needs an Anthropic key (`ANTHROPIC_API_KEY`, or `ant auth
+login`). Without one the server starts, says so on `GET /v1/ai/status`, shows
+**AI off** in the portal header, and every other capability is unaffected —
+incident reports still cluster, by zone and category rather than by reading
+the text. It has **not been run against the live API here**, because no
+credentials are configured in this environment; `docs/AI_LAYER.md` §7 sets out
+exactly what that does and does not leave verified.
 
 ## What's here and working right now
 
@@ -61,6 +69,21 @@ what's next.
 - Risk-weighted A* routing where a leg costs exposure rather than distance, so
   the safest way out is not the shortest one — returned with the shortest
   route beside it and the name of the zone it declined to use
+- A command copilot with six real tools over live state, push-to-talk voice
+  in and spoken replies out, and a visible tool-call trace — so an audience
+  can watch it read the venue rather than take its word for the numbers. It
+  cannot act: its state-changing tools return a proposal carrying the exact
+  request an operator's Approve click will send
+- Announcements generated in eight languages across three channels
+  (announcement, SMS/IVR, PA script), with panic-avoidance as a prompt
+  requirement and a checker for the rules that matter — and an operator
+  between every draft and the crowd
+- Citizen reports normalised and clustered: twelve reports of one thing become
+  one incident with corroboration count twelve, and a corroborated surge
+  reaches the risk engine as a `manual` observation carrying **only** a jostle
+  fraction, because a crowd cannot report its own density
+- After-action reports written from the record — timeline, sensor evidence,
+  decisions, and whether each intervention's prediction held up
 - A mobile app skeleton (Expo/React Native) fetching the twin and polling
   live state to colour and score the same zones on a phone
 
@@ -80,7 +103,7 @@ what's next.
 | Vision worker throughput | **12.9 FPS** at 640×480 on CPU (target: ≥10) |
 | Zones under ≥2-modality corroboration | **5** (target: ≥3) |
 
-334 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
+395 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
 and production-builds clean; the mobile app type-checks clean and passes all
 21 `expo-doctor` checks.
 
@@ -123,6 +146,7 @@ docs/
   PRD.md           The build contract — read this first
   RISK_MODEL.md    How risk is scored, how it's calibrated, what it measures
   INTERVENTIONS.md What the engine recommends, how it ranks, what it proves
+  AI_LAYER.md      The copilot, broadcasts, clustering — and what isn't verified
 config.yaml    Every calibration constant in the system (PRD Appendix B)
 ```
 
@@ -152,6 +176,15 @@ horizon is 15 minutes against a 45-minute scenario, which is visible in the
 results: the top two options score within 0.003 of each other, and the one the
 engine ranks second is the better choice over the full run. That, and five
 other limitations, are in `docs/INTERVENTIONS.md` §7.
+
+**The AI layer has never run against the live Anthropic API in this
+environment**, because no credentials are configured here. It is written
+against the documented SDK surface, the call shapes were checked against the
+installed package by introspection, and everything around that seam — prompts,
+tools, the proposal gate, clustering, the SSE protocol, every endpoint's
+degradation — is covered by the suite through a fake client. What that leaves
+unverified is spelled out in `docs/AI_LAYER.md` §7 rather than left for
+someone to discover.
 
 The dashboard has been driven end to end in a real browser — seek to the
 crush, read the alert, preview a counterfactual, approve it, watch the alert

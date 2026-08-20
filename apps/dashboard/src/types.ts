@@ -210,7 +210,13 @@ export interface Incident {
   cluster_id: string | null;
   corroboration_count: number;
   status: IncidentStatus;
+  /** Phase 6 (PRD §8.3). `normalised_by` says whether Claude read the report
+   * or whether it was grouped by zone and dropdown — different claims. */
+  summary: string;
+  entities: string[];
+  normalised_by: "ai" | "heuristic" | null;
   reported_at: string;
+  reported_at_sim_min: number;
   updated_at: string;
 }
 
@@ -366,4 +372,47 @@ export interface SafeRoute {
   shortest: RoutePlan;
   differs: boolean;
   reason: string;
+}
+
+// -- AI layer (PRD §8, §11.3) -----------------------------------------------
+
+export interface AIStatus {
+  available: boolean;
+  model: string;
+  /** Why not, when unavailable — names the variable to set. */
+  reason: string | null;
+  languages: string[];
+  capabilities: Record<string, boolean>;
+}
+
+export type CopilotProposalKind = "broadcast" | "marshals" | "intervention";
+
+/** Something the copilot wants an operator to do. `endpoint` and `payload`
+ * are the literal request an Approve click sends — the proposal is not a
+ * description of an action taken elsewhere, it *is* the action, unsent. */
+export interface CopilotProposal {
+  id: string;
+  kind: CopilotProposalKind;
+  zone_id: string;
+  summary: string;
+  endpoint: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+export interface BroadcastDraft {
+  severity: "info" | "advisory" | "urgent";
+  languages: Record<string, string>;
+  sms_short: Record<string, string>;
+  pa_script: Record<string, string>;
+  rationale: string;
+}
+
+export interface AfterActionReport {
+  id: string;
+  subject: string;
+  title: string;
+  markdown: string;
+  generated_at: string;
+  sim_t_min: number;
 }
