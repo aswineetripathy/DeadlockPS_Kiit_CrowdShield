@@ -97,8 +97,22 @@ verified.
   fraction, because a crowd cannot report its own density
 - After-action reports written from the record — timeline, sensor evidence,
   decisions, and whether each intervention's prediction held up
-- A mobile app skeleton (Expo/React Native) fetching the twin and polling
-  live state to colour and score the same zones on a phone
+- A companion phone app (Expo/React Native) in **two roles and eight
+  languages**: a visitor gets their zone's status, the venue map, a
+  risk-weighted way out *with the reason it is not the shortest*, zone-scoped
+  alerts, and a one-tap report that is auto zone-tagged and queues offline; a
+  marshal gets a task inbox with forward-only status, a zone brief led by
+  **upstream pressure** ("15,983 people will reach you in 1.5 min"), and a
+  roster that shows which hot zones have nobody in them
+- A consent screen with two equally-weighted buttons where "Alerts only" is
+  genuinely fully functional — the phone keeps resolving its own zone, so
+  alerts, the map and the route out all keep working, and only transmission
+  stops. That required splitting the sensing pipeline at the privacy boundary
+  rather than gating the whole of it
+- Degraded mode: the twin, zone states and the last scored safe route are
+  cached in SQLite, so with no network the map still draws, the zone still
+  resolves and a route still displays — under an honest "last updated" banner
+  — while incident reports queue locally and flush on the next good poll
 
 **What it measurably does** (reproduce with `python scripts/replay.py`, and
 `--intervene Z05@21.5` for the last two rows; written up in
@@ -220,6 +234,29 @@ above were found by looking, and would be found by looking again. That is the
 honest state of it, and a test harness is a Phase 8 decision, not a claim to
 make now.
 
-The mobile app's map rendering is verified by clean type-checking and
-bundling, not by an actual on-device screenshot — there's no iOS/Android
-simulator in this environment; that needs a real-device check before Phase 8.
+**Notifications need a development build; the rest of the app runs in Expo
+Go.** A physical Android test found why: `expo-notifications` dropped Android
+notification support from Expo Go in SDK 53, and its handler module calls
+`requireNativeModule` while its own body evaluates — so a static import threw,
+`app/_layout.tsx` never finished evaluating, and expo-router reported "missing
+the required default export" about a file whose default export is right there.
+`react-native-maps` turned out to do the same thing —
+`TurboModuleRegistry.getEnforcing('RNMapsAirModule')` at import, and being a
+*third-party* native module it is not in the Expo Go client at all. Both are
+now loaded lazily (`import type` for the types, a guarded `require` for the
+runtime) behind one owning module each, so Expo Go launches and the data,
+navigation, storage, i18n and consent layers are all testable there, while a
+development build keeps both capabilities entirely intact — no stub, no
+substitute. A startup-surface audit (29 modules, 13 packages) asserts that no
+third-party native module is imported eagerly. `docs/COMPANION.md` §5 has the
+diagnosis and §8 says which runtime each Phase 7 test belongs on.
+
+Short of that build, the app type-checks clean, bundles clean for Android
+through Metro, passes 21/21 `expo-doctor` checks, and `expo prebuild` produces
+a valid native project with the right applicationId and permissions — but no
+screen has rendered, no notification has fired and no camera has opened here.
+Phase 7's exit gate is specifically an on-device, airplane-mode test, and it
+has not been run. The offline logic it exercises is
+written and reviewable (`lib/db.ts`, and the cache-first reads and queue flush
+in `lib/app-state.tsx`); written and reviewable is not the same as run.
+`docs/COMPANION.md` §8 is the full list.

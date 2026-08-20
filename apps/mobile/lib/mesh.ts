@@ -16,6 +16,16 @@
 // never constructed into anything this module exports or sends — it is
 // consumed by resolveZone/haversineM and discarded. See app/schemas.py's
 // MeshReport, which has no field capable of holding one.
+//
+// **The two halves are separate hooks, and that separation is PRD §10.4.**
+// `useDeviceZone` is everything above the boundary: it runs whenever the app
+// knows which twin it is in, because a person who chose "Alerts only" still
+// needs their phone to work out which zone they are standing in — that is how
+// they get a zone-scoped alert and a route out. `useMeshReporter` is the
+// transmit half, and only it is gated on consent. "Alerts only" is a fully
+// functional mode, not a degraded one, and the way to make that true is for
+// the sensing that serves *you* to be independent of the sensing that serves
+// the venue.
 
 import * as Location from "expo-location";
 import { useEffect, useRef, useState } from "react";
@@ -76,65 +86,70 @@ function classifyMotion(samples: number[]): MotionState {
   return "walking";
 }
 
-export interface MeshReporterStatus {
-  active: boolean;
+// ---------------------------------------------------------------------------
+// Above the boundary — what the phone works out about itself
+// ---------------------------------------------------------------------------
+
+export interface DeviceZone {
+  /** The zone this phone is standing in, or null when it is outside every
+   * zone in the twin — which is a real answer, not a failure. */
   zoneId: string | null;
   motionState: MotionState | null;
-  lastReportAt: Date | null;
+  speedBucket: SpeedBucket;
+  /** False until the person has granted location permission. Everything else
+   * in the app still works; only "which zone are you in" does not. */
+  located: boolean;
   error: string | null;
 }
 
-const IDLE_STATUS: MeshReporterStatus = {
-  active: false,
+const IDLE_DEVICE: DeviceZone = {
   zoneId: null,
   motionState: null,
-  lastReportAt: null,
+  speedBucket: "stationary",
+  located: false,
   error: null,
 };
 
-/** Runs the pipeline above for as long as `enabled` is true, posting to
- * `POST /v1/mesh/reports` on the real report cadence. Returns status for the
- * UI only — nothing sensor-derived is exposed beyond what's already safe to
- * show the phone's own owner (which zone, how they're moving). Stopping
- * (enabled=false, or unmount) tears down both sensor subscriptions and
- * forgets everything: the next start begins with a fresh ephemeral_id, same
- * as a phone that was switched off and back on. */
-export function useMeshReporter(twin: TwinVenue | null, enabled: boolean): MeshReporterStatus {
-  const [status, setStatus] = useState<MeshReporterStatus>(IDLE_STATUS);
-
+/** The on-device half of Lane A. Reads sensors, resolves a zone, and sends
+ * nothing anywhere. Safe to run in "Alerts only" mode, which is the point. */
+export function useDeviceZone(twin: TwinVenue | null, enabled: boolean): DeviceZone {
+  const [device, setDevice] = useState<DeviceZone>(IDLE_DEVICE);
   const accelSamples = useRef<number[]>([]);
   const lastFix = useRef<{ point: [number, number]; ts: number } | null>(null);
-  const currentZoneId = useRef<string | null>(null);
-  const currentSpeedBucket = useRef<SpeedBucket>("stationary");
-  const ephemeralId = useRef<string>(randomEphemeralId());
-  const idExpiresAt = useRef<number>(Date.now() + ID_ROTATION_MS);
 
   useEffect(() => {
     if (!enabled || !twin) {
-      setStatus(IDLE_STATUS);
+      setDevice(IDLE_DEVICE);
       return;
     }
 
     let cancelled = false;
     let locationSub: Location.LocationSubscription | null = null;
     let accelSub: { remove: () => void } | null = null;
-    let reportTimer: ReturnType<typeof setInterval> | null = null;
+    let motionTimer: ReturnType<typeof setInterval> | null = null;
 
     async function start() {
-      const { status: permission } = await Location.requestForegroundPermissionsAsync();
+      const { status } = await Location.requestForegroundPermissionsAsync();
       if (cancelled) return;
-      if (permission !== "granted") {
-        setStatus({ ...IDLE_STATUS, error: "Location permission denied" });
+      if (status !== "granted") {
+        setDevice({ ...IDLE_DEVICE, error: "Location permission denied" });
         return;
       }
 
       Accelerometer.setUpdateInterval(1000 / ACCEL_SAMPLE_HZ);
       accelSub = Accelerometer.addListener(({ x, y, z }) => {
-        const magnitude = Math.hypot(x, y, z);
         const samples = accelSamples.current;
-        samples.push(magnitude);
+        samples.push(Math.hypot(x, y, z));
         if (samples.length > MOTION_WINDOW_SIZE) samples.shift();
       });
+
+      // Classified on a timer rather than per-sample: 20 Hz of setState would
+      // re-render the whole tree twenty times a second to move a word.
+      motionTimer = setInterval(() => {
+        if (cancelled) return;
+        const motionState = classifyMotion(accelSamples.current);
+        setDevice((d) => (d.motionState === motionState ? d : { ...d, motionState }));
+      }, 1000);
 
       locationSub = await Location.watchPositionAsync(
         { accuracy: Location.Accuracy.Balanced, timeInterval: 4000, distanceInterval: 15 },
@@ -143,49 +158,24 @@ export function useMeshReporter(twin: TwinVenue | null, enabled: boolean): MeshR
           const point: [number, number] = [fix.coords.longitude, fix.coords.latitude];
           const ts = fix.timestamp;
           const zone = resolveZone(point, twin.zones);
-          currentZoneId.current = zone?.id ?? null;
 
+          let speedBucket: SpeedBucket | null = null;
           const prev = lastFix.current;
-          if (prev && zone) {
+          if (prev) {
             const dtSeconds = (ts - prev.ts) / 1000;
-            if (dtSeconds > 0) {
-              currentSpeedBucket.current = nearestSpeedBucket(haversineM(prev.point, point) / dtSeconds);
-            }
+            if (dtSeconds > 0) speedBucket = nearestSpeedBucket(haversineM(prev.point, point) / dtSeconds);
           }
           lastFix.current = { point, ts };
-          setStatus((s) => ({ ...s, active: true, zoneId: zone?.id ?? null, error: null }));
+
+          setDevice((d) => ({
+            ...d,
+            zoneId: zone?.id ?? null,
+            speedBucket: speedBucket ?? d.speedBucket,
+            located: true,
+            error: null,
+          }));
         },
       );
-
-      setStatus((s) => ({ ...s, active: true, error: null }));
-
-      reportTimer = setInterval(() => {
-        const zoneId = currentZoneId.current;
-        if (!zoneId) return; // outside every zone -- nothing to report, same as a real phone
-
-        if (Date.now() >= idExpiresAt.current) {
-          ephemeralId.current = randomEphemeralId();
-          idExpiresAt.current = Date.now() + ID_ROTATION_MS;
-        }
-
-        const motionState = classifyMotion(accelSamples.current);
-        const report: MeshReport = {
-          zone_id: zoneId,
-          motion_state: motionState,
-          speed_bucket: currentSpeedBucket.current,
-          ephemeral_id: ephemeralId.current,
-          ts: new Date().toISOString(),
-        };
-
-        api
-          .postMeshReports([report])
-          .then(() => {
-            if (!cancelled) setStatus((s) => ({ ...s, motionState, lastReportAt: new Date(), error: null }));
-          })
-          .catch((e) => {
-            if (!cancelled) setStatus((s) => ({ ...s, error: String(e) }));
-          });
-      }, REPORT_INTERVAL_MS);
     }
 
     start();
@@ -194,12 +184,85 @@ export function useMeshReporter(twin: TwinVenue | null, enabled: boolean): MeshR
       cancelled = true;
       locationSub?.remove();
       accelSub?.remove();
-      if (reportTimer) clearInterval(reportTimer);
+      if (motionTimer) clearInterval(motionTimer);
       accelSamples.current = [];
       lastFix.current = null;
-      currentZoneId.current = null;
     };
   }, [enabled, twin]);
+
+  return device;
+}
+
+// ---------------------------------------------------------------------------
+// Below the boundary — what leaves the phone, and only with consent
+// ---------------------------------------------------------------------------
+
+export interface MeshReporterStatus {
+  active: boolean;
+  lastReportAt: Date | null;
+  error: string | null;
+}
+
+const IDLE_REPORTER: MeshReporterStatus = { active: false, lastReportAt: null, error: null };
+
+/** Posts what `useDeviceZone` worked out, on the real report cadence, for as
+ * long as `enabled` is true. Stopping forgets the ephemeral id, so the next
+ * start looks like a phone that was switched off and on again. */
+export function useMeshReporter(device: DeviceZone, enabled: boolean): MeshReporterStatus {
+  const [status, setStatus] = useState<MeshReporterStatus>(IDLE_REPORTER);
+  const ephemeralId = useRef<string>(randomEphemeralId());
+  const idExpiresAt = useRef<number>(Date.now() + ID_ROTATION_MS);
+  // The timer reads the newest reading through a ref rather than closing over
+  // it, so a 12 s interval does not need tearing down and rebuilding every
+  // time the person takes a step.
+  const latest = useRef(device);
+  latest.current = device;
+
+  useEffect(() => {
+    if (!enabled) {
+      setStatus(IDLE_REPORTER);
+      return;
+    }
+    let cancelled = false;
+    ephemeralId.current = randomEphemeralId();
+    idExpiresAt.current = Date.now() + ID_ROTATION_MS;
+    setStatus({ ...IDLE_REPORTER, active: true });
+
+    const timer = setInterval(() => {
+      const { zoneId, motionState, speedBucket } = latest.current;
+      if (!zoneId) return; // outside every zone -- nothing to report, same as a real phone
+
+      if (Date.now() >= idExpiresAt.current) {
+        ephemeralId.current = randomEphemeralId();
+        idExpiresAt.current = Date.now() + ID_ROTATION_MS;
+      }
+
+      const report: MeshReport = {
+        zone_id: zoneId,
+        motion_state: motionState ?? "walking",
+        speed_bucket: speedBucket,
+        ephemeral_id: ephemeralId.current,
+        ts: new Date().toISOString(),
+      };
+
+      api
+        .postMeshReports([report])
+        .then(() => {
+          if (!cancelled) setStatus({ active: true, lastReportAt: new Date(), error: null });
+        })
+        .catch((e) => {
+          // A failed upload is not worth telling a visitor about — they did
+          // not ask to be a sensor. It is kept for the Privacy screen, which
+          // is where someone who cares would look.
+          if (!cancelled) setStatus((s) => ({ ...s, error: String(e) }));
+        });
+    }, REPORT_INTERVAL_MS);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [enabled]);
 
   return status;
 }

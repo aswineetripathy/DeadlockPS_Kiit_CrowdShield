@@ -688,6 +688,78 @@ class TaskPatch(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# The marshal's own view (PRD §10.2) — Phase 7's half of the task model.
+#
+# A marshal is **not** an anonymous participant, and this is the one place in
+# the system where that is true. Everywhere else — the phone mesh, incident
+# reports, the vision lane — the privacy rule is that no individual is
+# identifiable (PRD §12.1). A marshal is on duty, carrying a venue-issued id,
+# and "where is everyone" is the entire point of §10.2's Roster: a coverage
+# gap you cannot see is a coverage gap you cannot fix. So presence here is
+# named, coarse (a zone, never a coordinate — the same boundary the mesh lane
+# draws), and lives only as long as the shift, like every other
+# rehearsal-scoped record.
+# ---------------------------------------------------------------------------
+
+
+class Marshal(BaseModel):
+    """One marshal on the roster, as everyone else sees them."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str
+    name: str = ""
+    zone_id: Optional[str] = None  # where they last reported in from
+    last_seen: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    open_tasks: int = 0
+
+
+class MarshalCheckIn(BaseModel):
+    """`POST /v1/marshals/{id}/presence` — a marshal's phone reporting in.
+
+    Zone-level, like `MeshReport`: the field that could hold a coordinate does
+    not exist, so a future change cannot quietly start sending one."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: Optional[str] = None
+    name: str = ""
+
+
+class UpstreamSource(BaseModel):
+    """One zone's contribution to what is heading toward another."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    zone_name: str
+    occupancy: int
+    level: RiskLevel
+    distance_m: float
+    eta_min: float
+
+
+class ZoneBrief(BaseModel):
+    """PRD §10.2's Zone Brief: the assigned zone's live state *and upstream
+    pressure* — "3,000 people will reach you in 6 minutes".
+
+    The headline is deliberately the arrival, not the current density. A
+    marshal standing in a zone can already see how full it is; what they
+    cannot see is the wave behind the wall.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    zone_name: str
+    state: ZoneState
+    upstream_people: int
+    upstream_eta_min: Optional[float] = None  # None when nothing is upstream
+    sources: list[UpstreamSource] = Field(default_factory=list)
+    headline: str = ""
+
+
+# ---------------------------------------------------------------------------
 # Broadcast (PRD §11.5, §7.4 item 3).
 #
 # The record is real and complete here; the *content* is not yet. PRD §8.2's

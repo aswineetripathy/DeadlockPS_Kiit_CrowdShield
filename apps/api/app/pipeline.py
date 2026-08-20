@@ -56,6 +56,7 @@ from app.ai.copilot import ProposalStore
 from app.incidents import IncidentStore
 from app.interventions import InterventionEngine
 from app.ledger import Ledger
+from app.marshals import MarshalRoster
 from app.mesh import MeshAdapter
 from app.risk import RiskEngine
 from app.schemas import AfterActionReport, Observation, ZoneState
@@ -121,6 +122,10 @@ class Pipeline:
         self.ledger = Ledger()
         self.incidents = IncidentStore(cfg.ai.incidents)
         self.tasks = TaskStore()
+        # PRD §10.2's roster. Shift-scoped like everything else here: a
+        # marshal marked present in a timeline the operator just scrubbed
+        # away is worse than an empty roster, because it looks like coverage.
+        self.marshals = MarshalRoster()
         # AI-layer state that belongs to *this replay* (PRD §8): what the
         # copilot has put in front of an operator, and the reports written
         # about what happened. Reset with everything else, for the same reason
@@ -153,6 +158,7 @@ class Pipeline:
         self.ledger.reset()
         self.incidents.reset()
         self.tasks.reset()
+        self.marshals.reset()
         self.interventions.reset()
         self.proposals.reset()
         self.reports.clear()

@@ -379,6 +379,56 @@ def test_dispatching_into_an_unknown_zone_is_422(client):
     assert client.post("/v1/marshals/marshal-7/tasks", json=body).status_code == 422
 
 
+# -- The marshal's own view (PRD §10.2) — Phase 7 ----------------------------
+
+
+def test_a_marshal_joins_the_roster_by_checking_in(client):
+    marshal = client.post(
+        "/v1/marshals/M-11/presence", json={"zone_id": "Z05", "name": "A. Rane"}
+    ).json()
+    assert marshal["id"] == "M-11" and marshal["zone_id"] == "Z05"
+
+    roster = client.get("/v1/marshals").json()
+    assert "M-11" in [m["id"] for m in roster]
+
+
+def test_the_roster_shows_what_each_marshal_is_carrying(client):
+    client.post("/v1/marshals/M-12/presence", json={"zone_id": "Z05", "name": "S. Iyer"})
+    client.post(
+        "/v1/marshals/M-12/tasks",
+        json={"zone_id": "Z05", "instruction": "Hold the east barricade", "urgency": "immediate"},
+    )
+    entry = next(m for m in client.get("/v1/marshals").json() if m["id"] == "M-12")
+    assert entry["open_tasks"] == 1
+
+
+def test_checking_in_from_a_zone_the_venue_does_not_have_is_422(client):
+    assert client.post("/v1/marshals/M-13/presence", json={"zone_id": "ZZZ"}).status_code == 422
+
+
+def test_presence_has_no_field_a_coordinate_could_live_in(client):
+    """The privacy boundary is drawn in the schema, not in a convention: a
+    later change cannot quietly start sending a position."""
+    response = client.post(
+        "/v1/marshals/M-14/presence",
+        json={"zone_id": "Z05", "lat": 19.07, "lon": 72.87},
+    )
+    assert response.status_code == 422
+
+
+def test_the_zone_brief_reports_what_is_heading_toward_the_marshal(at_the_crush):
+    brief = at_the_crush.get("/v1/zones/Z05/brief").json()
+    assert brief["zone_id"] == "Z05"
+    assert brief["state"]["zone_id"] == "Z05", "the brief carries live state too, so one request is enough"
+    assert brief["upstream_people"] > 0
+    assert "Z04" in [s["zone_id"] for s in brief["sources"]]
+    assert "will reach you in" in brief["headline"]
+
+
+def test_a_brief_for_a_zone_the_venue_does_not_have_is_404(client):
+    assert client.get("/v1/zones/ZZZ/brief").status_code == 404
+
+
 def test_the_safe_route_endpoint_answers_with_both_routes(client):
     route = client.get("/v1/routes/safe", params={"from": "Z07", "to": "EXIT"}).json()
     assert route["safest"]["zones"][0] == "Z07"

@@ -17,7 +17,11 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "package": "dev.crowdshield.companion",
+      "permissions": [
+        "POST_NOTIFICATIONS"
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -30,6 +34,24 @@
           "locationWhenInUsePermission": "CrowdShield works out which zone of the venue you're in, on your device. Your exact location is never sent anywhere.",
           "isIosBackgroundLocationEnabled": false,
           "isAndroidBackgroundLocationEnabled": false
+        }
+      ],
+      "expo-sqlite",
+      "expo-localization",
+      [
+        "expo-notifications",
+        {
+          "color": "#eb5757",
+          "defaultChannel": "crowd-alerts",
+          "enableBackgroundRemoteNotifications": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "CrowdShield attaches a photo to a safety report only if you choose to take one. The photo stays on your phone.",
+          "photosPermission": "CrowdShield attaches a photo to a safety report only if you choose one. The photo stays on your phone.",
+          "microphonePermission": false
         }
       ]
     ],

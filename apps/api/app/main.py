@@ -41,6 +41,7 @@ from app.ai.brief import venue_brief
 from app.ai.client import AIClient, AIUnavailable
 from app.ai.copilot import Copilot, sse
 from app.ai.tools import CopilotContext
+from app.marshals import zone_brief
 from app.routing import NoRoute, safe_route
 from app.schemas import (
     ActionMessage,
@@ -64,6 +65,8 @@ from app.schemas import (
     IncidentPatch,
     InterventionAction,
     InterventionOutcome,
+    Marshal,
+    MarshalCheckIn,
     MeshReportBatch,
     ObservationBatch,
     RecommendationMessage,
@@ -78,6 +81,7 @@ from app.schemas import (
     TaskPatch,
     TickMessage,
     TwinVenue,
+    ZoneBrief,
     ZoneForecastOut,
     ZoneState,
 )
@@ -749,6 +753,38 @@ async def patch_task(task_id: str, patch: TaskPatch) -> Task:
         raise HTTPException(404, f"Unknown task '{task_id}'")
     await state.manager.broadcast(TaskMessage(event="updated", task=task))
     return task
+
+
+# ---------------------------------------------------------------------------
+# The marshal's own view (PRD §10.2) — Phase 7.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/marshals", response_model=list[Marshal])
+def list_marshals() -> list[Marshal]:
+    """The roster: who is on duty, roughly where, and how much they are
+    carrying (PRD §10.2). Stale entries are dropped by the store rather than
+    shown greyed out — a roster's job is to make a coverage gap visible, and a
+    marshal whose phone died reads as coverage if they are still listed."""
+    return state.pipeline.marshals.list(state.pipeline.tasks)
+
+
+@app.post("/v1/marshals/{marshal_id}/presence", response_model=Marshal)
+def marshal_check_in(marshal_id: str, body: MarshalCheckIn) -> Marshal:
+    """A marshal's phone reporting in. Zone-level only; see app/marshals.py
+    for why this is the one identified record in the system."""
+    if body.zone_id is not None:
+        _require_zone(body.zone_id, 422)
+    return state.pipeline.marshals.check_in(marshal_id, body.zone_id, body.name)
+
+
+@app.get("/v1/zones/{zone_id}/brief", response_model=ZoneBrief)
+def get_zone_brief(zone_id: str) -> ZoneBrief:
+    """PRD §10.2's Zone Brief — the zone's live state and what is heading
+    toward it. The headline is the arrival, not the density: a marshal can see
+    the crowd they are standing in, not the one behind the wall."""
+    _require_zone(zone_id)
+    return zone_brief(state.twin, state.pipeline.store.latest, zone_id, state.cfg)
 
 
 # ---------------------------------------------------------------------------
