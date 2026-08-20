@@ -170,10 +170,11 @@ ai: # PRD §8 — the AI layer
     # Verified against OpenRouter's live catalogue: free, 131k context, and
     # supporting tools, tool_choice, response_format and structured_outputs —
     # the three capabilities this layer needs. `openai/gpt-oss-120b:free` does
-    # NOT exist; the 120B GPT-OSS is paid-only. For free 120B scale, swap in
-    # nvidia/nemotron-3-super-120b-a12b:free, which has the same capabilities.
+    # NOT exist; the 120B GPT-OSS is paid-only, so free 120B scale means
+    # Nemotron. `openai/gpt-oss-20b:free` is the smaller fallback, and was
+    # unreliable at producing a proposal rather than describing one.
     # OPENROUTER_MODEL overrides this without touching the file.
-    model: openai/gpt-oss-20b:free
+    model: nvidia/nemotron-3-super-120b-a12b:free
     base_url: https://openrouter.ai/api/v1
     # Attribution headers OpenRouter asks for. Not secrets.
     referer: https://github.com/crowdshield
