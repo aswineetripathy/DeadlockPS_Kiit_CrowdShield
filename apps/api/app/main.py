@@ -6,8 +6,11 @@ app/pipeline.py), streaming scored zone state and alerts over WebSocket
 
 Multi-modal sensing (privacy-gated phone mesh, vision edge) and fusion across
 them are implemented — see app/mesh.py, app/vision/, app/fusion.py. The
-intervention engine and the AI layer are later phases and are not
-implemented here.
+zone forecast trajectory (app/sim/propagate.py), audit ledger (app/ledger.py)
+and incident reports (app/incidents.py) back the Command portal's drill-down,
+Audit, and Incidents views (PRD §9.1-§9.2). The intervention engine and the
+AI layer are later phases and are not implemented here — incidents are
+stored as reported, with no AI clustering yet.
 """
 
 from __future__ import annotations
@@ -25,7 +28,22 @@ from pydantic import BaseModel, Field
 from app.alerting import AlertEvent
 from app.config import Config, get_config
 from app.pipeline import Pipeline
-from app.schemas import Alert, AlertMessage, MeshReportBatch, ObservationBatch, SimMessage, TickMessage, TwinVenue, ZoneState
+from app.schemas import (
+    Alert,
+    AlertMessage,
+    AuditEntry,
+    ForecastPoint,
+    Incident,
+    IncidentCreate,
+    IncidentPatch,
+    MeshReportBatch,
+    ObservationBatch,
+    SimMessage,
+    TickMessage,
+    TwinVenue,
+    ZoneForecastOut,
+    ZoneState,
+)
 from app.sim.engine import CTMEngine
 from app.sim.loader import load_scenario
 from app.twin import Twin
@@ -175,6 +193,7 @@ async def lifespan(app: FastAPI):
 
 
 async def _broadcast_alerts(events: list[AlertEvent]) -> None:
+    _audit_alert_events(events)
     for ev in events:
         await state.manager.broadcast(AlertMessage(event=ev.kind, alert=ev.alert))
         if ev.kind == "opened":
@@ -183,6 +202,38 @@ async def _broadcast_alerts(events: list[AlertEvent]) -> None:
                 ev.alert.zone_id, ev.alert.level, ev.alert.crs, ev.alert.basis,
                 ev.alert.ttc_min, ev.alert.opened_at_sim_min or 0.0,
             )
+
+
+def _audit_alert_events(events: list[AlertEvent]) -> None:
+    """Ledger the open/close half of an alert's life — not "updated", which
+    fires on every notable tick a live alert stays open, and an audit trail
+    of "still red, still red, still red" is not one an operator can read
+    (PRD §11.5, §12.1 principle 6). Open and close are the two events with a
+    discrete before/after an inquiry would actually ask about.
+
+    Called separately from the WS broadcast (`_broadcast_alerts`, and the
+    `seek` branch of `sim_control` below) because the two have different
+    jobs: a connected dashboard wants only the *current* picture after a
+    seek, not a burst replaying every alert that opened and closed along the
+    way (see that handler's own comment) — but the audit ledger's entire
+    point is that full history, so it always gets the complete event list a
+    seek or a live tick actually produced."""
+    for ev in events:
+        if ev.kind not in ("opened", "closed"):
+            continue
+        state.pipeline.ledger.append(
+            actor="system",
+            event_type=f"alert_{ev.kind}",
+            payload={
+                "alert_id": ev.alert.id,
+                "zone_id": ev.alert.zone_id,
+                "level": ev.alert.level,
+                "crs": ev.alert.crs,
+                "basis": ev.alert.basis,
+                "ttc_min": ev.alert.ttc_min,
+                "corroborated_by": ev.alert.corroborated_by,
+            },
+        )
 
 
 async def _tick_loop() -> None:
@@ -250,6 +301,26 @@ def get_zone_history(zone_id: str, window: str = "30m") -> list[ZoneState]:
         raise HTTPException(404, f"Unknown zone '{zone_id}'")
     n = state.pipeline.store.ticks_for_window(_parse_window(window))
     return state.pipeline.store.history_window(zone_id, n=n)
+
+
+@app.get("/v1/zones/{zone_id}/forecast", response_model=ZoneForecastOut)
+def get_zone_forecast(zone_id: str) -> ZoneForecastOut:
+    """The twin-propagation trajectory behind the zone drill-down's
+    actual-vs-predicted chart (PRD §9.1 task 4.4, §6.5 estimator 2). Pulled
+    on demand rather than pushed over the WS stream, since it only changes
+    once every `forecast_refresh_ticks` — see app/sim/propagate.py."""
+    if zone_id not in state.pipeline.store.zone_ids:
+        raise HTTPException(404, f"Unknown zone '{zone_id}'")
+    forecast = state.pipeline.risk.forecast_for(zone_id)
+    if forecast is None:
+        return ZoneForecastOut(zone_id=zone_id)
+    return ZoneForecastOut(
+        zone_id=zone_id,
+        ttc_min=forecast.ttc_min,
+        peak_crs=forecast.peak_crs,
+        peak_at_min=forecast.peak_at_min,
+        trajectory=[ForecastPoint(t_min_ahead=t, crs=c, pressure=p) for t, c, p in forecast.trajectory],
+    )
 
 
 @app.post("/v1/observations")
@@ -326,8 +397,55 @@ async def patch_alert(alert_id: str, patch: AlertPatch) -> Alert:
     if alert.state == "closed":
         raise HTTPException(409, "Alert is already closed")
     alert.state = patch.state
+    state.pipeline.ledger.append(
+        actor="operator",
+        event_type="alert_acknowledged",
+        payload={"alert_id": alert.id, "zone_id": alert.zone_id, "crs": alert.crs},
+    )
     await state.manager.broadcast(AlertMessage(event="updated", alert=alert))
     return alert
+
+
+# ---------------------------------------------------------------------------
+# Incidents (PRD §10.1, §11.3) — citizen/marshal reports. AI clustering
+# (PRD §8.3) is Phase 6; every report is its own Incident here.
+# ---------------------------------------------------------------------------
+
+
+@app.post("/v1/incidents", response_model=Incident)
+def post_incident(body: IncidentCreate) -> Incident:
+    if body.zone_id not in state.pipeline.store.zone_ids:
+        raise HTTPException(422, f"Unknown zone_id '{body.zone_id}'")
+    return state.pipeline.incidents.create(body)
+
+
+@app.get("/v1/incidents", response_model=list[Incident])
+def get_incidents() -> list[Incident]:
+    return state.pipeline.incidents.list()
+
+
+@app.patch("/v1/incidents/{incident_id}", response_model=Incident)
+def patch_incident(incident_id: str, patch: IncidentPatch) -> Incident:
+    incident = state.pipeline.incidents.set_status(incident_id, patch.status)
+    if incident is None:
+        raise HTTPException(404, f"Unknown incident '{incident_id}'")
+    return incident
+
+
+# ---------------------------------------------------------------------------
+# Audit ledger (PRD §11.5, §12.1) — hash-chained, append-only.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/audit", response_model=list[AuditEntry])
+def get_audit() -> list[AuditEntry]:
+    return state.pipeline.ledger.entries
+
+
+@app.get("/v1/audit/verify")
+def verify_audit() -> dict:
+    intact, entries = state.pipeline.ledger.verify()
+    return {"intact": intact, "entries": entries}
 
 
 # ---------------------------------------------------------------------------
@@ -352,7 +470,8 @@ async def sim_control(req: SimControlRequest) -> SimMessage:
     elif req.action == "seek":
         if req.t_min is None:
             raise HTTPException(422, "seek requires t_min")
-        await state.sim.seek(req.t_min)
+        events = await state.sim.seek(req.t_min)
+        _audit_alert_events(events)  # the ledger gets the full history a live run would have produced
         await state.manager.broadcast(TickMessage(zones=list(state.pipeline.store.latest.values())))
         # Replay the seek's alert history as the current picture, not as a
         # burst of every open/close that happened along the way.

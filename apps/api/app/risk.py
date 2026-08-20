@@ -163,6 +163,12 @@ class ZoneForecast:
     peak_crs: float
     peak_at_min: float
     drivers_at_crossing: dict[str, float]
+    # (minutes from now, crs, pressure) at every persistence-sustained step of
+    # the horizon — what the dashboard's zone drill-down overlays on the
+    # actual trend as the "predicted" curve (PRD §9.1, task 4.4). Empty until
+    # the persistence window fills, same as `peak_crs`/`ttc_min` — a forecast
+    # this module would not itself trust is not one to draw as a line either.
+    trajectory: list[tuple[float, float, float]] = field(default_factory=list)
 
 
 class Forecaster(Protocol):

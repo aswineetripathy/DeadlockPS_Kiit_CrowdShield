@@ -121,3 +121,55 @@ export interface AlertMessage {
 }
 
 export type StreamMessage = TickMessage | SimMessage | AlertMessage;
+
+export interface ForecastPoint {
+  t_min_ahead: number;
+  crs: number;
+  pressure: number;
+}
+
+export interface ZoneForecast {
+  zone_id: string;
+  ttc_min: number | null;
+  peak_crs: number;
+  peak_at_min: number;
+  trajectory: ForecastPoint[];
+}
+
+export interface PrivacyStatus {
+  k_anonymity: number;
+  dp_epsilon: number;
+  reporting_zones: string[];
+  suppressed_zones: string[];
+  distinct_reporters: number;
+}
+
+export interface AuditEntry {
+  seq: number;
+  ts: string;
+  actor: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  payload_hash: string;
+  prev_hash: string;
+  hash: string;
+}
+
+export type IncidentCategory = "crowd_surge" | "medical" | "barricade" | "lost_person" | "other";
+export type IncidentStatus = "new" | "acknowledged" | "resolved";
+export type ReporterRole = "citizen" | "marshal";
+
+export interface Incident {
+  id: string;
+  zone_id: string;
+  category: IncidentCategory;
+  severity: "info" | "advisory" | "urgent";
+  reported_by_role: ReporterRole;
+  raw_text: string;
+  lang: string;
+  cluster_id: string | null;
+  corroboration_count: number;
+  status: IncidentStatus;
+  reported_at: string;
+  updated_at: string;
+}

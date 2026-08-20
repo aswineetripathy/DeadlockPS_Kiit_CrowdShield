@@ -14,7 +14,7 @@ maths (PRD §6.1), documented per-field below.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -357,3 +357,100 @@ class SimMessage(BaseModel):
     speed: float
     scenario: Optional[str] = None
     duration_min: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Zone forecast (PRD §6.5, §9.1 task 4.4) — the twin-propagation trajectory
+# behind the zone drill-down's actual-vs-predicted chart. Pulled on demand
+# (GET, not pushed over the WS stream) because it only changes once every
+# `forecast_refresh_ticks`, not every tick — see app/sim/propagate.py.
+# ---------------------------------------------------------------------------
+
+
+class ForecastPoint(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    t_min_ahead: float  # minutes from now, not an absolute sim time
+    crs: float
+    pressure: float
+
+
+class ZoneForecastOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    ttc_min: Optional[float] = None
+    peak_crs: float = 0.0
+    peak_at_min: float = 0.0
+    trajectory: list[ForecastPoint] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Governance — audit ledger (PRD §11.5, §12.1) and citizen/marshal incident
+# reports (PRD §10.1, §11.3). AI clustering/normalisation of raw reports
+# (PRD §8.3) and the WS push for a new incident are Phase 6 additions, same
+# as this file's note above about recommendation/action/broadcast messages —
+# not stubbed here ahead of the phase that produces them. What's here is the
+# real, durable part: the record itself.
+# ---------------------------------------------------------------------------
+
+
+class AuditEntry(BaseModel):
+    """One append-only ledger row. `hash` chains to `prev_hash`, so an
+    entry edited or removed after the fact breaks `verify()` from that point
+    forward — see app/ledger.py."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int
+    ts: datetime
+    actor: str
+    event_type: str
+    payload: dict[str, Any]
+    payload_hash: str
+    prev_hash: str
+    hash: str
+
+
+IncidentCategory = Literal["crowd_surge", "medical", "barricade", "lost_person", "other"]
+IncidentSeverity = Literal["info", "advisory", "urgent"]
+IncidentStatus = Literal["new", "acknowledged", "resolved"]
+ReporterRole = Literal["citizen", "marshal"]
+
+
+class IncidentCreate(BaseModel):
+    """`POST /v1/incidents` body (PRD §10.1's Report screen: category grid,
+    optional free text, auto zone-tagged by the client — never a raw
+    coordinate, same rule as `Observation`). Category is self-selected by the
+    reporter here; inferring it from free text is Phase 6's AI layer."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    category: IncidentCategory
+    reported_by_role: ReporterRole = "citizen"
+    raw_text: str = ""
+    lang: str = "en"
+
+
+class Incident(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    zone_id: str
+    category: IncidentCategory
+    severity: IncidentSeverity = "advisory"
+    reported_by_role: ReporterRole = "citizen"
+    raw_text: str = ""
+    lang: str = "en"
+    cluster_id: Optional[str] = None  # Phase 6: AI-clustered dedup key; unset until then
+    corroboration_count: int = 1
+    status: IncidentStatus = "new"
+    reported_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class IncidentPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: IncidentStatus

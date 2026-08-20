@@ -91,6 +91,46 @@ def test_acknowledging_an_unknown_alert_is_404(at_the_crush):
     assert at_the_crush.patch("/v1/alerts/nope", json={"state": "acknowledged"}).status_code == 404
 
 
+# -- Zone forecast (PRD §9.1 task 4.4) --------------------------------------
+# Still on `at_the_crush`'s seek — these must run before any test below
+# resets or re-seeks the shared, module-scoped client (that fixture's setup
+# only runs once; see its docstring).
+
+
+def test_zone_forecast_has_a_trajectory_once_the_venue_is_under_load(at_the_crush):
+    forecast = at_the_crush.get("/v1/zones/Z05/forecast").json()
+    assert forecast["zone_id"] == "Z05"
+    assert forecast["trajectory"]
+    t_values = [p["t_min_ahead"] for p in forecast["trajectory"]]
+    assert t_values == sorted(t_values)
+
+
+def test_zone_forecast_of_an_unknown_zone_is_404(client):
+    assert client.get("/v1/zones/ZZZ/forecast").status_code == 404
+
+
+# -- Audit ledger (PRD §11.5) ------------------------------------------------
+
+
+def test_alert_lifecycle_is_written_to_the_audit_ledger(at_the_crush):
+    entries = at_the_crush.get("/v1/audit").json()
+    event_types = {e["event_type"] for e in entries}
+    assert "alert_opened" in event_types
+    z05_entries = [e for e in entries if e["payload"].get("zone_id") == "Z05"]
+    assert z05_entries
+
+
+def test_the_ledger_verifies_intact(at_the_crush):
+    assert at_the_crush.get("/v1/audit/verify").json()["intact"] is True
+
+
+def test_acknowledging_an_alert_is_also_audited(at_the_crush):
+    alert_id = at_the_crush.get("/v1/alerts").json()[0]["id"]
+    at_the_crush.patch(f"/v1/alerts/{alert_id}", json={"state": "acknowledged"})
+    entries = at_the_crush.get("/v1/audit").json()
+    assert any(e["event_type"] == "alert_acknowledged" for e in entries)
+
+
 def test_observations_accept_the_extended_contract(client):
     """counterflow/throughflow are additive on Observation; a lane that sends
     them must not be rejected, and one that omits them must still work."""
@@ -143,3 +183,31 @@ def test_reset_clears_alerts_and_state(client):
     client.post("/v1/sim/control", json={"action": "reset"})
     assert client.get("/v1/alerts").json() == []
     assert all(z["crs"] == 0 for z in client.get("/v1/state").json())
+
+
+# -- Incidents (PRD §10.1, §11.3) -------------------------------------------
+# Order-independent: zone_id is validated against the twin, not sim state, so
+# these are safe to run after the reset above.
+
+
+def test_an_incident_can_be_reported_and_listed(client):
+    body = {"zone_id": "Z05", "category": "barricade", "reported_by_role": "citizen", "raw_text": "fence down"}
+    created = client.post("/v1/incidents", json=body).json()
+    assert created["status"] == "new"
+    listed = client.get("/v1/incidents").json()
+    assert any(i["id"] == created["id"] for i in listed)
+
+
+def test_reporting_an_incident_in_an_unknown_zone_is_422(client):
+    body = {"zone_id": "ZZZ", "category": "other"}
+    assert client.post("/v1/incidents", json=body).status_code == 422
+
+
+def test_an_incidents_status_can_be_updated(client):
+    created = client.post("/v1/incidents", json={"zone_id": "Z05", "category": "medical"}).json()
+    updated = client.patch(f"/v1/incidents/{created['id']}", json={"status": "acknowledged"})
+    assert updated.json()["status"] == "acknowledged"
+
+
+def test_updating_an_unknown_incident_is_404(client):
+    assert client.patch("/v1/incidents/nope", json={"status": "resolved"}).status_code == 404

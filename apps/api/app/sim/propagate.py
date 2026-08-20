@@ -92,6 +92,7 @@ class TwinPropagator:
         crossing_drivers: dict[str, dict[str, float]] = {zid: {} for zid in zone_ids}
         peak: dict[str, tuple[float, float, dict[str, float]]] = {zid: (0.0, 0.0, {}) for zid in zone_ids}
         recent: dict[str, deque[float]] = {zid: deque(maxlen=self.persistence) for zid in zone_ids}
+        trajectory: dict[str, list[tuple[float, float, float]]] = {zid: [] for zid in zone_ids}
 
         for step in range(1, self.steps + 1):
             t_min = step * self.dt / 60.0
@@ -120,6 +121,7 @@ class TwinPropagator:
                 if len(window) < self.persistence:
                     continue
                 sustained = min(window)
+                trajectory[zid].append((t_min, sustained, result.pressure))
 
                 if sustained > peak[zid][0]:
                     peak[zid] = (sustained, t_min, result.drivers)
@@ -133,6 +135,7 @@ class TwinPropagator:
                 peak_crs=peak[zid][0],
                 peak_at_min=peak[zid][1],
                 drivers_at_crossing=crossing_drivers[zid] or peak[zid][2],
+                trajectory=trajectory[zid],
             )
             for zid in zone_ids
         }

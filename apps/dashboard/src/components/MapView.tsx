@@ -1,9 +1,10 @@
-import { LngLatBounds, Map as MapLibreMap, setWorkerUrl } from "maplibre-gl";
+import { LngLatBounds, Map as MapLibreMap, Marker, setWorkerUrl } from "maplibre-gl";
 import type { LngLatLike, MapGeoJSONFeature, MapLayerMouseEvent, StyleSpecification } from "maplibre-gl";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { useEffect, useRef } from "react";
+import { makeLocalFrame, ringCentroid } from "../lib/geo";
 import { ParticleSystem } from "../lib/particles";
-import { levelOf, LEVEL_COLOR } from "../lib/risk";
+import { densityColor, levelOf, LEVEL_COLOR } from "../lib/risk";
 import type { TwinVenue, ZoneState } from "../types";
 // MapLibre derives its worker script URL from import.meta.url of its own
 // module (see maplibre-gl-dev.mjs's defaultWorkerUrl()); under Vite's dev
@@ -15,10 +16,19 @@ import type { TwinVenue, ZoneState } from "../types";
 import maplibreWorkerUrl from "maplibre-gl/dist/maplibre-gl-worker.mjs?url";
 setWorkerUrl(maplibreWorkerUrl);
 
+export interface MapLayers {
+  fillMode: "risk" | "heat";
+  showFlow: boolean;
+  showCamera: boolean;
+}
+
+export const DEFAULT_MAP_LAYERS: MapLayers = { fillMode: "risk", showFlow: false, showCamera: true };
+
 interface Props {
   twin: TwinVenue;
   zones: Record<string, ZoneState>;
   onHoverZone: (zoneId: string | null) => void;
+  layers: MapLayers;
 }
 
 // Blank offline style — no external tile/glyph host. This is a fictional
@@ -30,30 +40,34 @@ const BLANK_STYLE: StyleSpecification = {
   layers: [{ id: "bg", type: "background", paint: { "background-color": "#0b1016" } }],
 };
 
-/** Paint every zone polygon from its current risk level. Split out because
- * it has to run from two places: the live-state effect, and the map's own
- * `load` handler — see the comment at the call site there. */
-function paintZones(map: MapLibreMap, twin: TwinVenue, zones: Record<string, ZoneState>) {
+/** Paint every zone polygon from its current risk level or density,
+ * depending on the layer toggle's fill mode (PRD §9.1 task 4.2). Split out
+ * because it has to run from two places: the live-state effect, and the
+ * map's own `load` handler — see the comment at the call site there. */
+function paintZones(map: MapLibreMap, twin: TwinVenue, zones: Record<string, ZoneState>, fillMode: "risk" | "heat") {
   for (const z of twin.zones) {
     const s = zones[z.id];
-    map.setFeatureState(
-      { source: "zones", id: zoneNumericId(z.id) },
-      { color: LEVEL_COLOR[levelOf(s)], density: s?.density ?? 0 },
-    );
+    const color = fillMode === "heat" ? densityColor(s?.density ?? 0) : LEVEL_COLOR[levelOf(s)];
+    map.setFeatureState({ source: "zones", id: zoneNumericId(z.id) }, { color, density: s?.density ?? 0 });
   }
 }
 
-export function MapView({ twin, zones, onHoverZone }: Props) {
+export function MapView({ twin, zones, onHoverZone, layers }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const particlesRef = useRef<ParticleSystem | null>(null);
+  const markersRef = useRef<Marker[]>([]);
   const zonesRef = useRef(zones);
   zonesRef.current = zones;
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
+  const frameRef = useRef(makeLocalFrame(twin.origin_lon, twin.origin_lat));
 
   // Map + zone layers — created once per twin.
   useEffect(() => {
     if (!containerRef.current) return;
+    frameRef.current = makeLocalFrame(twin.origin_lon, twin.origin_lat);
 
     const bounds = new LngLatBounds();
     for (const z of twin.zones) for (const [lon, lat] of z.polygon) bounds.extend([lon, lat]);
@@ -89,7 +103,7 @@ export function MapView({ twin, zones, onHoverZone }: Props) {
       // once here from whatever has already arrived is what stops the map
       // opening all-green next to an open RED alert when the simulator is
       // paused and no further tick is coming to correct it.
-      paintZones(map, twin, zonesRef.current);
+      paintZones(map, twin, zonesRef.current, layersRef.current.fillMode);
 
       map.addLayer({
         id: "zones-fill",
@@ -133,23 +147,52 @@ export function MapView({ twin, zones, onHoverZone }: Props) {
         onHoverZone(null);
         map.getCanvas().style.cursor = "";
       });
+
+      // Camera pins (PRD §9.1 task 4.2). The twin has no camera-position
+      // field — a camera's calibration lives in data/calib/*.homography.json,
+      // never exposed over the API — so this places a pin at the centroid of
+      // whichever zone lists a "cam-*" source_id in its `sensors`, which is
+      // the one thing the twin genuinely does say about where a camera is.
+      for (const z of twin.zones) {
+        const camera = z.sensors.find((s) => s.startsWith("cam-"));
+        if (!camera) continue;
+        const el = document.createElement("div");
+        el.textContent = "📷";
+        el.title = camera;
+        el.style.fontSize = "16px";
+        el.style.filter = "drop-shadow(0 1px 2px rgba(0,0,0,0.6))";
+        el.style.cursor = "default";
+        el.style.display = layersRef.current.showCamera ? "block" : "none";
+        el.dataset.cameraPin = "true";
+        const marker = new Marker({ element: el, anchor: "center" }).setLngLat(ringCentroid(z.polygon)).addTo(map);
+        markersRef.current.push(marker);
+      }
     });
 
     particlesRef.current = new ParticleSystem(twin.zones, twin.origin_lon, twin.origin_lat);
 
     return () => {
+      for (const m of markersRef.current) m.remove();
+      markersRef.current = [];
       map.remove();
       mapRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [twin]);
 
-  // Live zone-state -> feature-state color updates.
+  // Live zone-state -> feature-state color updates, and fill-mode changes.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !map.isStyleLoaded() || !map.getSource("zones")) return;
-    paintZones(map, twin, zones);
-  }, [zones, twin]);
+    paintZones(map, twin, zones, layers.fillMode);
+  }, [zones, twin, layers.fillMode]);
+
+  // Camera pin visibility.
+  useEffect(() => {
+    for (const marker of markersRef.current) {
+      marker.getElement().style.display = layers.showCamera ? "block" : "none";
+    }
+  }, [layers.showCamera]);
 
   // Particle animation loop, drawn on a canvas overlaid on the map.
   useEffect(() => {
@@ -164,6 +207,8 @@ export function MapView({ twin, zones, onHoverZone }: Props) {
     const ctx = c0.getContext("2d")!;
     let raf = 0;
     let last = performance.now();
+    const centroids = twin.zones.map((z) => ({ id: z.id, center: ringCentroid(z.polygon) as [number, number] }));
+    const ARROW_LOOKAHEAD_S = 6; // how far, in real seconds of travel, the arrow's length represents
 
     function resize() {
       const { clientWidth, clientHeight } = containerRef.current!;
@@ -192,6 +237,25 @@ export function MapView({ twin, zones, onHoverZone }: Props) {
         ctx.arc(p.x, p.y, 1.4, 0, Math.PI * 2);
         ctx.fill();
       }
+      if (layersRef.current.showFlow) {
+        ctx.save();
+        ctx.scale(devicePixelRatio, devicePixelRatio);
+        ctx.strokeStyle = "#e8edf2cc";
+        ctx.fillStyle = "#e8edf2cc";
+        ctx.lineWidth = 1.5;
+        for (const { id, center } of centroids) {
+          const [vx, vy] = zonesRef.current[id]?.velocity ?? [0, 0];
+          const speed = Math.hypot(vx, vy);
+          if (speed < 0.05) continue;
+          const [cx, cy] = frameRef.current.toLocalM(center[0], center[1]);
+          const tipLonLat = frameRef.current.toLonLat(cx + vx * ARROW_LOOKAHEAD_S, cy + vy * ARROW_LOOKAHEAD_S);
+          const from = m.project(center as LngLatLike);
+          const to = m.project(tipLonLat as LngLatLike);
+          drawArrow(ctx, from.x, from.y, to.x, to.y);
+        }
+        ctx.restore();
+      }
+
       ctx.restore();
       raf = requestAnimationFrame(draw);
     }
@@ -213,4 +277,23 @@ export function MapView({ twin, zones, onHoverZone }: Props) {
 // MapLibre feature-state ids must be numbers; zone ids are "Z01".."Z14".
 function zoneNumericId(zoneId: string): number {
   return parseInt(zoneId.replace(/\D/g, ""), 10);
+}
+
+/** A line with a small triangular head, in screen-pixel space. Used for the
+ * "Flow" layer (PRD §9.1 task 4.2) — v-bar per zone, drawn from its
+ * centroid, oriented and scaled by the fused velocity `MapView`'s draw loop
+ * already reads off `ZoneState` every frame. */
+function drawArrow(ctx: CanvasRenderingContext2D, x1: number, y1: number, x2: number, y2: number) {
+  const angle = Math.atan2(y2 - y1, x2 - x1);
+  const headLength = 6;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(x2, y2);
+  ctx.lineTo(x2 - headLength * Math.cos(angle - Math.PI / 6), y2 - headLength * Math.sin(angle - Math.PI / 6));
+  ctx.lineTo(x2 - headLength * Math.cos(angle + Math.PI / 6), y2 - headLength * Math.sin(angle + Math.PI / 6));
+  ctx.closePath();
+  ctx.fill();
 }

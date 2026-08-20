@@ -6,10 +6,10 @@ Season 3, Round 2. Full product spec, phase plan, and design rationale:
 
 ## Status
 
-**Phases 0–2 complete** — foundations, digital twin & crowd simulator, and the
-risk engine with alerting. Phases 3–8 (multi-modal sensing & fusion, command
-portal, interventions, AI layer, mobile completion, deliverables) are not
-started — see the phase plan in the PRD for what's next.
+**Phases 0–4 complete** — foundations, digital twin & crowd simulator, the
+risk engine with alerting, multi-modal sensing & fusion, and the command
+portal. Phases 5–8 (intervention engine, AI layer, Companion completion,
+deliverables) are not started — see the phase plan in the PRD for what's next.
 
 ## What's here and working right now
 
@@ -36,9 +36,19 @@ started — see the phase plan in the PRD for what's next.
   the twin's own graph and capacities. The second is what buys the lead time
 - A three-gate alert filter (persistence · corroboration · hysteresis) and the
   alert lifecycle, streaming over the same WebSocket
-- A dashboard (Vite/React/MapLibre) rendering the live venue map coloured by
-  risk level, a risk board ranked by CRS, an alert strip carrying the
-  decomposition and corroboration, a particle flow overlay and a transport bar
+- Three sensing lanes — phone mesh, vision edge, simulator — all emitting the
+  *same* `Observation` through the same door, fused per zone by confidence,
+  coverage and staleness. No sensor-specific branch exists inside the risk
+  engine, which is the architectural bet the whole plan rests on
+- A privacy gate every mesh report passes through before it becomes visible:
+  on-device zoning (no coordinate is accepted by the API at all), k-anonymity
+  suppression at k=5, Laplace DP at ε=1.0, and rotating ephemeral IDs
+- An append-only, SHA-256 hash-chained audit ledger with a `verify` walk, and
+  a citizen/marshal incident record with its status workflow
+- A six-view command portal (Vite/React/MapLibre): a live map with five
+  toggleable layers, a CRS-ranked risk board, a zone drill-down carrying the
+  actual-vs-forecast pressure curve and the driver decomposition, alert cards,
+  a unified live feed, plus Analytics, Incidents, Reports, Audit and Privacy
 - A mobile app skeleton (Expo/React Native) fetching the twin and polling
   live state to colour and score the same zones on a phone
 
@@ -52,9 +62,9 @@ written up in [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md)):
 | False alarms over 2 h of `busy-but-safe` | **0** — at a sustained 4 p/m², where a density threshold alarms for 90 minutes |
 | Tick latency (fuse + risk + gate, 14 zones) | mean **2.3 ms** (budget: 500 ms) |
 
-95 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints and
-production-builds clean; the mobile app type-checks clean and passes all 21
-`expo-doctor` checks.
+256 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
+and production-builds clean; the mobile app type-checks clean and passes all
+21 `expo-doctor` checks.
 
 ## Run it
 

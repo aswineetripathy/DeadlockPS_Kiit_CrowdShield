@@ -52,6 +52,8 @@ from pathlib import Path
 
 from app.alerting import AlertEngine, AlertEvent
 from app.config import REPO_ROOT, Config
+from app.incidents import IncidentStore
+from app.ledger import Ledger
 from app.mesh import MeshAdapter
 from app.risk import RiskEngine
 from app.schemas import Observation, ZoneState
@@ -107,6 +109,14 @@ class Pipeline:
         self.propagator = TwinPropagator(twin, engine, cfg)
         self.risk = RiskEngine(twin, cfg, forecaster=self.propagator)
         self.alerts = AlertEngine(cfg)
+        # Governance state (PRD §11.5, §10.1) — reset alongside the sim-tick-
+        # coupled state above so a rehearsal seek doesn't leave duplicate
+        # "alert opened" entries from a discarded timeline in the ledger. A
+        # real deployment never calls reset(), so this is purely
+        # demo-rehearsal hygiene, not a stand-in for the PRD's 1-year ledger
+        # retention policy.
+        self.ledger = Ledger()
+        self.incidents = IncidentStore()
 
         self.mesh_swarm = MeshSwarm(cfg.mesh, id_rotation_minutes=cfg.privacy.id_rotation_minutes)
         self.mesh_adapter = MeshAdapter(cfg=cfg.mesh, k_anonymity=cfg.privacy.k_anonymity, dp_epsilon=cfg.privacy.dp_epsilon)
@@ -122,6 +132,8 @@ class Pipeline:
         self.alerts.reset()
         self.mesh_adapter.reset()
         self.mesh_swarm.reset()
+        self.ledger.reset()
+        self.incidents.reset()
         for camera in self._cameras:
             camera.source.reset()
             camera.worker.reset()

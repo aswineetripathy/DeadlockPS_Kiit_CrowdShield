@@ -55,6 +55,53 @@ export const SOURCE_KIND_COLOR: Record<ReturnType<typeof sourceKind>, string> = 
   manual: "#f2c94c",
 };
 
+/** Colours for the driver decomposition stacked bar (PRD §6.3, task 4.4) —
+ * one per CRS factor, distinct from LEVEL_COLOR since these answer "why",
+ * not "how bad". `pressure` (turbulence) gets the boldest colour: it is the
+ * dominant weight in the model (w=2.2) and the whole thesis's headline term. */
+export const DRIVER_COLOR: Record<string, string> = {
+  pressure: "#eb5757",
+  compression: "#f2994a",
+  counterflow: "#bb6bd9",
+  density: "#56ccf2",
+  rate: "#f2c94c",
+  jostle: "#6fcf97",
+};
+
+// config.yaml's risk.rho_crit (PRD Appendix B) — mirrored by hand, like
+// apps/mobile/lib/mesh.ts already mirrors the backend's other constants.
+// Only used here to pick a reference point for the heat layer's colour
+// scale; the risk engine itself is the one and only source of the CRS the
+// rest of the UI is built around.
+const RHO_CRIT_PM2 = 5.0;
+const HEAT_STOPS: [number, [number, number, number]][] = [
+  [0, [11, 22, 38]], // near-empty -> the map's own background tone
+  [0.4, [56, 204, 242]], // light -> cool blue
+  [0.8, [242, 201, 76]], // approaching rho_crit -> amber
+  [1.3, [235, 87, 87]], // well past rho_crit -> red
+];
+
+/** Map layer toggle's "Heat" mode (PRD §9.1 task 4.2) — density, not risk
+ * level. Deliberately a different scale from LEVEL_COLOR: heat answers "how
+ * full", risk answers "how dangerous", and the whole point of the pressure
+ * model (PRD §6.2) is that those two questions have different answers. */
+export function densityColor(density: number): string {
+  const t = Math.max(0, density) / RHO_CRIT_PM2;
+  let lo = HEAT_STOPS[0];
+  let hi = HEAT_STOPS[HEAT_STOPS.length - 1];
+  for (let i = 0; i < HEAT_STOPS.length - 1; i++) {
+    if (t >= HEAT_STOPS[i][0] && t <= HEAT_STOPS[i + 1][0]) {
+      lo = HEAT_STOPS[i];
+      hi = HEAT_STOPS[i + 1];
+      break;
+    }
+  }
+  const span = hi[0] - lo[0] || 1;
+  const f = Math.max(0, Math.min(1, (t - lo[0]) / span));
+  const [r, g, b] = lo[1].map((c, i) => Math.round(c + (hi[1][i] - c) * f));
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
 export function formatTtc(minutes: number | null | undefined): string {
   if (minutes === null || minutes === undefined) return "—";
   if (minutes < 0.5) return "now";

@@ -1,8 +1,13 @@
 import { useEffect, useState } from "react";
-import { AlertBanner } from "./components/AlertBanner";
-import { MapView } from "./components/MapView";
+import { AlertCards } from "./components/AlertCards";
+import { AnalyticsView } from "./components/AnalyticsView";
+import { AuditView } from "./components/AuditView";
+import { CommandView } from "./components/CommandView";
+import { IncidentsView } from "./components/IncidentsView";
+import { NavTabs, type View } from "./components/NavTabs";
+import { PrivacyView } from "./components/PrivacyView";
+import { ReportsView } from "./components/ReportsView";
 import { TransportBar } from "./components/TransportBar";
-import { ZoneList } from "./components/ZoneList";
 import { useLiveStream } from "./hooks/useLiveStream";
 import { api } from "./lib/api";
 import type { TwinVenue } from "./types";
@@ -10,12 +15,21 @@ import type { TwinVenue } from "./types";
 export default function App() {
   const [twin, setTwin] = useState<TwinVenue | null>(null);
   const [twinError, setTwinError] = useState<string | null>(null);
-  const [hoveredZoneId, setHoveredZoneId] = useState<string | null>(null);
-  const { zones, alerts, sim, status } = useLiveStream();
+  const [view, setView] = useState<View>("command");
+  const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
+  const { zones, alerts, feed, sim, status } = useLiveStream();
 
   useEffect(() => {
     api.getTwin().then(setTwin).catch((e) => setTwinError(String(e)));
   }, []);
+
+  // Cross-view zone linkage (PRD §9.2's Incidents "map linkage", and every
+  // alert/feed row): selecting a zone anywhere always jumps to Command,
+  // where the drill-down and map actually live.
+  function selectZone(zoneId: string) {
+    setSelectedZoneId(zoneId);
+    setView("command");
+  }
 
   const totalOccupancy = Object.values(zones).reduce((s, z) => s + z.occupancy, 0);
 
@@ -55,16 +69,17 @@ export default function App() {
         </div>
       </header>
 
-      <AlertBanner alerts={alerts} twin={twin} />
+      <NavTabs view={view} onChange={setView} />
+      <AlertCards alerts={alerts} twin={twin} onSelectZone={selectZone} />
 
-      <div className="flex min-h-0 flex-1">
-        <main className="min-w-0 flex-1">
-          <MapView twin={twin} zones={zones} onHoverZone={setHoveredZoneId} />
-        </main>
-        <aside className="w-80 shrink-0 border-l border-white/10 bg-[#0e141b]">
-          <ZoneList twin={twin} zones={zones} hoveredZoneId={hoveredZoneId} />
-        </aside>
-      </div>
+      {view === "command" && (
+        <CommandView twin={twin} zones={zones} feed={feed} selectedZoneId={selectedZoneId} onSelectZone={setSelectedZoneId} />
+      )}
+      {view === "analytics" && <AnalyticsView twin={twin} zones={zones} />}
+      {view === "incidents" && <IncidentsView twin={twin} onSelectZone={selectZone} />}
+      {view === "reports" && <ReportsView />}
+      {view === "audit" && <AuditView />}
+      {view === "privacy" && <PrivacyView />}
 
       <TransportBar sim={sim} />
     </div>
