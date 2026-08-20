@@ -22,15 +22,23 @@ Tools are built as closures over a `CopilotContext` rather than as module
 functions over a global. That keeps this module free of any dependency on the
 running server (`app/main.py` supplies the context, with its own locking) and
 makes the whole set trivially fakeable in tests.
+
+**Nothing here is vendor-specific.** Each tool is a `ToolSpec` — a name, a
+description, plain JSON Schema, and an async handler — which
+`app/ai/provider.py` renders into Anthropic's or OpenAI's wire shape. The
+schemas are written out rather than derived from the signatures because the
+tool surface handed to a model is a contract, and a contract belongs in one
+readable place; `tests/test_ai_layer.py` pins each one against the schema the
+Anthropic SDK derives from the same function, so they cannot drift.
 """
 
 from __future__ import annotations
 
+import inspect
 import json
 from typing import Any, Protocol
 
-from anthropic import beta_async_tool
-
+from app.ai.provider import ToolSpec
 from app.schemas import CopilotProposal
 
 
@@ -71,7 +79,6 @@ def build_tools(ctx: CopilotContext) -> list[Any]:
     brief's cache on every request.
     """
 
-    @beta_async_tool
     async def get_zone_state(zone_id: str) -> str:
         """Current fused state of one zone: density, crowd pressure, divergence,
         counterflow, occupancy, Crush Risk Score, risk level, time-to-critical,
@@ -84,7 +91,6 @@ def build_tools(ctx: CopilotContext) -> list[Any]:
         """
         return _dump(await ctx.zone_state(zone_id))
 
-    @beta_async_tool
     async def get_venue_summary() -> str:
         """Every zone ranked by Crush Risk Score, with level, density,
         time-to-critical and reporting lanes, plus open alerts, total occupancy
@@ -93,7 +99,6 @@ def build_tools(ctx: CopilotContext) -> list[Any]:
         """
         return _dump(await ctx.venue_summary())
 
-    @beta_async_tool
     async def query_history(zone_id: str, window: str = "10m") -> str:
         """Time series for one zone over a recent window — what happened, not
         what is happening. Answers questions like "was it already climbing at
@@ -106,7 +111,6 @@ def build_tools(ctx: CopilotContext) -> list[Any]:
         """
         return _dump(await ctx.zone_history(zone_id, window))
 
-    @beta_async_tool
     async def run_counterfactual(zone_id: str, actions: list[dict[str, Any]]) -> str:
         """Predict what a set of actions would do, against doing nothing.
 
@@ -128,7 +132,6 @@ def build_tools(ctx: CopilotContext) -> list[Any]:
         """
         return _dump(await ctx.counterfactual(zone_id, actions))
 
-    @beta_async_tool
     async def draft_broadcast(zone_id: str, intent: str, languages: list[str]) -> str:
         """Compose a multilingual announcement for the people in a zone and
         return it as a **proposal**. Nothing is sent. The draft appears on the
@@ -154,7 +157,6 @@ def build_tools(ctx: CopilotContext) -> list[Any]:
             }
         )
 
-    @beta_async_tool
     async def dispatch_marshals(zone_id: str, count: int) -> str:
         """Stage a marshal deployment to a zone and return it as a **proposal**.
         No marshal is dispatched. The task appears on the operator's screen with
@@ -175,14 +177,114 @@ def build_tools(ctx: CopilotContext) -> list[Any]:
             }
         )
 
+    zone_arg = {"type": "string", "description": "Zone id such as Z05."}
     return [
-        get_zone_state,
-        get_venue_summary,
-        query_history,
-        run_counterfactual,
-        draft_broadcast,
-        dispatch_marshals,
+        ToolSpec(
+            name="get_zone_state",
+            description=_describe(get_zone_state),
+            parameters=_object({"zone_id": {**zone_arg, "description": "Zone id such as Z05. Use get_venue_summary if unsure."}}),
+            handler=get_zone_state,
+        ),
+        ToolSpec(
+            name="get_venue_summary",
+            description=_describe(get_venue_summary),
+            parameters=_object({}),
+            handler=get_venue_summary,
+        ),
+        ToolSpec(
+            name="query_history",
+            description=_describe(query_history),
+            parameters=_object(
+                {
+                    "zone_id": zone_arg,
+                    "window": {
+                        "type": "string",
+                        "description": "Lookback in simulated time, like 90s, 10m or 2h. Defaults to 10m.",
+                    },
+                },
+                required=["zone_id"],
+            ),
+            handler=query_history,
+        ),
+        ToolSpec(
+            name="run_counterfactual",
+            description=_describe(run_counterfactual),
+            parameters=_object(
+                {
+                    "zone_id": {"type": "string", "description": "The zone the question is about, such as Z05."},
+                    "actions": {
+                        "type": "array",
+                        "description": ACTIONS_DESCRIPTION,
+                        "items": {"type": "object", "additionalProperties": True},
+                    },
+                }
+            ),
+            handler=run_counterfactual,
+        ),
+        ToolSpec(
+            name="draft_broadcast",
+            description=_describe(draft_broadcast),
+            parameters=_object(
+                {
+                    "zone_id": {"type": "string", "description": "Zone whose visitors should receive it, such as Z05."},
+                    "intent": {"type": "string", "description": "What the crowd should do, in one plain sentence."},
+                    "languages": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "ISO codes to generate. Pass an empty list for all eight configured languages, which is almost always right.",
+                    },
+                }
+            ),
+            handler=draft_broadcast,
+        ),
+        ToolSpec(
+            name="dispatch_marshals",
+            description=_describe(dispatch_marshals),
+            parameters=_object(
+                {
+                    "zone_id": {"type": "string", "description": "Zone the marshals would go to, such as Z05."},
+                    "count": {"type": "integer", "description": "How many marshals."},
+                }
+            ),
+            handler=dispatch_marshals,
+        ),
     ]
+
+
+
+
+#: Spelled out once and shared by the schema and the docstring, because the
+#: action vocabulary is the one part of the tool surface a model most often
+#: gets subtly wrong and the two must say exactly the same thing.
+ACTIONS_DESCRIPTION = (
+    'Action objects. Each is {"type": ACTION_TYPE, "target": ID, "params": {...}}. '
+    "Types: OPEN_GATE, CLOSE_GATE, METER_GATE (params.rate_pps), ONE_WAY "
+    '(params.direction "fwd" or "rev"), OPEN_EMERGENCY_EXIT, DIVERT, '
+    "DEPLOY_MARSHALS (params.marshals), BROADCAST. Target is a gate id for the "
+    'gate actions, a passage id like "Z04->Z05" for ONE_WAY and DIVERT, and a '
+    "zone id otherwise."
+)
+
+
+def _object(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
+    """A strict object schema. Both providers' strict modes want
+    `additionalProperties: false` and an explicit `required` list."""
+    return {
+        "type": "object",
+        "properties": properties,
+        "required": required if required is not None else list(properties),
+        "additionalProperties": False,
+    }
+
+
+def _describe(func: Any) -> str:
+    """The handler's docstring, minus its `Args:` block.
+
+    Per-argument text lives in the schema, so repeating it in the description
+    would send the model the same words twice and make the two drift.
+    """
+    doc = inspect.cleandoc(func.__doc__ or "")
+    return doc.split("\n\nArgs:", 1)[0].split("\nArgs:", 1)[0].strip()
 
 
 #: Tools that would change the world if they were allowed to. Nothing in this

@@ -4,11 +4,12 @@
 after-action report. Companion to PRD §8, and to
 [`INTERVENTIONS.md`](INTERVENTIONS.md), whose engine the copilot drives.*
 
-> **Read §7 before believing anything else in this document.** The AI layer is
-> written against the documented Anthropic SDK surface and is fully exercised
-> by the test suite through a fake client. It has **not** been run against the
-> live API, because no credentials are configured in the environment it was
-> built in. §7 says exactly which claims that does and does not undermine.
+> **Read §9 before believing anything else in this document.** The layer runs
+> on either of two providers. The OpenRouter transport has been exercised
+> against the live API as far as authentication; the Anthropic path has never
+> made a live call, because no Anthropic credentials exist in the environment
+> this was built in. §9 says exactly which claims that does and does not
+> undermine.
 
 ---
 
@@ -26,25 +27,115 @@ anything to a crowd.
 | Incident normalisation | §8.3 | Free text in any language → a dedup key that collapses reports into one corroborated incident |
 | After-action report | §8.4 | The document a district administration is left with, including whether the predictions were right |
 
-Everything is `claude-opus-5` with adaptive thinking. Cost is controlled with
-`output_config.effort` per call site — `high` for the copilot and the report,
-`low` for a translation into a fixed structure — rather than by dropping to a
-weaker model for the cheap work. All of it lives in `config.yaml`.
+---
+
+## 2. Providers
+
+    AIProvider                        app/ai/provider.py
+    ├── AnthropicProvider             app/ai/anthropic_provider.py
+    └── OpenRouterProvider            app/ai/openrouter_provider.py
+
+Selected from the environment; no credential is ever read from a file in this
+repository.
+
+```sh
+# A free model — no subscription needed
+export AI_PROVIDER=openrouter
+export OPENROUTER_API_KEY=sk-or-v1-...
+export OPENROUTER_MODEL=openai/gpt-oss-20b:free   # optional; this is the default
+
+# Or Anthropic
+export AI_PROVIDER=anthropic
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+`AI_PROVIDER` unset picks whichever has credentials, preferring Anthropic on a
+tie. If neither does, `GET /v1/ai/status` names *both* variables rather than
+only the one it happened to try — "no credentials" is more useful when it says
+which two things it looked for.
+
+|  | Anthropic | OpenRouter |
+|---|---|---|
+| Default model | `claude-opus-5` | `openai/gpt-oss-20b:free` |
+| Transport | `anthropic` SDK, tool runner | `httpx`, OpenAI-compatible REST |
+| Effort | `output_config.effort`, five levels | `reasoning_effort`, clamped to three |
+| Prompt caching | `cache_control: ephemeral` on the venue brief | none (a free model has nothing to save) |
+| Tool loop | SDK tool runner | explicit, in `stream_turn` |
+| Cost | paid | free |
+
+**What is identical:** the six tools, their schemas, the proposal gate, the
+`TurnEvent` stream the dashboard consumes, the SSE wire format, and every
+degradation path. `copilot.py`, `broadcast.py`, `reports.py` and `main.py` did
+not change when the second provider was added, and neither did any tool
+contract.
+
+Within a provider it is one model everywhere, with cost controlled per call
+site by effort — `high` for the copilot and the report, `low` for a
+translation into a fixed structure — rather than by dropping to a weaker model
+for the cheap work.
 
 ---
 
-## 2. One seam
+## 3. Choosing an OpenRouter model
 
-`app/ai/client.py` is the only module that imports the SDK. The copilot,
-broadcast generation, normalisation and the report depend on a three-method
-surface — `stream_turn`, `parse`, `stream_text` — and nothing else.
+Verified against OpenRouter's live catalogue rather than assumed:
 
-That is not tidiness. It is what makes the rest of the layer testable without
-a network: `tests/conftest.py`'s `FakeAI` is forty lines, and behind it the
-prompts, the tool wiring, the proposal gate, the clustering, the SSE protocol
-and every endpoint are covered by the suite. It also means the surface that
-*cannot* be covered that way is one small file, which is a much more useful
-thing to say than "the AI layer is tested".
+- **`openai/gpt-oss-120b:free` does not exist.** The 120B GPT-OSS is
+  paid-only. The only free GPT-OSS variant is the 20B.
+- **`openai/gpt-oss-20b:free`** — the default here. 131k context, and
+  `supported_parameters` includes `tools`, `tool_choice`, `response_format`
+  and `structured_outputs`: exactly the three capabilities this layer needs.
+- **`nvidia/nemotron-3-super-120b-a12b:free`** — free 120B-scale with the same
+  capability set, if that is wanted. One environment variable.
+
+Nine free models currently satisfy all three requirements. To re-check:
+
+```sh
+curl -s https://openrouter.ai/api/v1/models | python3 -c '
+import json,sys
+for m in json.load(sys.stdin)["data"]:
+    p, sp = m.get("pricing", {}), set(m.get("supported_parameters") or [])
+    free = float(p.get("prompt",1) or 0)==0 and float(p.get("completion",1) or 0)==0
+    if free and {"tools","structured_outputs"} <= sp:
+        print(m["id"], m.get("context_length"))'
+```
+
+A model that lacks tool calling will not work: the copilot has no path to live
+state without it, and under this system prompt a model with no tools has
+nothing it is permitted to say.
+
+---
+
+## 4. One seam
+
+`app/ai/client.py` selects a provider and forwards to it; the providers are the
+only modules that touch a vendor API. The copilot, broadcast generation,
+normalisation and the report depend on a three-method surface —
+`stream_turn`, `parse`, `stream_text` — and nothing else.
+
+That is not tidiness, and adding OpenRouter is the proof: it required a new
+provider, a provider-neutral `ToolSpec`, and config. It required no change to
+`copilot.py`, `broadcast.py`, `reports.py`, `main.py`, the dashboard's SSE
+handling, or any of the six tool contracts.
+
+It is also what makes the layer testable without a network. `tests/conftest.py`'s
+`FakeAI` stands in for the whole seam; `tests/test_ai_providers.py` goes one
+level lower and drives the *real* OpenRouter parser, tool loop and error
+handling through an `httpx.MockTransport`, so the transport is covered too.
+
+### Tools are described once
+
+`app/ai/tools.py` has no vendor import. Each tool is a `ToolSpec` — a name, a
+description, plain JSON Schema, and an async handler — which each provider
+renders into its own wire shape (`input_schema` for Anthropic, a
+`{"type": "function"}` wrapper for OpenAI-compatible APIs).
+
+The schemas are written out rather than derived from the handler signatures,
+because the tool surface handed to a model is a contract and a contract should
+be readable in one place. The Anthropic provider still hands the SDK the
+underlying function, so the SDK derives its own schema — and a test pins the
+two together, because a provider being told something different from the other
+one is exactly the bug this design could otherwise hide.
 
 ### Caching, and why the brief is boring on purpose
 
@@ -66,7 +157,7 @@ cached prefix is a number the copilot could quote without having fetched it.
 
 ---
 
-## 3. The copilot (PRD §8.1)
+## 5. The copilot (PRD §8.1)
 
 ### Six tools, two kinds
 
@@ -127,7 +218,7 @@ to pass through unchecked.
 
 ---
 
-## 4. Multilingual broadcast (PRD §8.2)
+## 6. Multilingual broadcast (PRD §8.2)
 
 The problem statement asks, verbatim, *"what announcements should be made to
 reduce panic?"* — so the wording rules are the feature, not decoration around
@@ -153,7 +244,7 @@ out of a paragraph.
 
 `review_draft()` catches a missing language, an over-length SMS, and alarming
 wording in the English at a severity that does not justify it. What it cannot
-check is whether the eight translations are *good* — see §8.
+check is whether the eight translations are *good* — see §10.
 
 ### Two endpoints, not one
 
@@ -172,7 +263,7 @@ goes out.
 
 ---
 
-## 5. Incidents (PRD §8.3)
+## 7. Incidents (PRD §8.3)
 
 Citizen reports arrive as free text, in eight languages, from people who are
 frightened and typing one-handed. Twelve of them saying "barricade broke near
@@ -222,7 +313,7 @@ exist.
 
 ---
 
-## 6. After-action report (PRD §8.4)
+## 8. After-action report (PRD §8.4)
 
 `GET /v1/reports/after-action/{incident_id}`, streamed as Markdown. The
 subject is an **alert id** — operationally, "an incident" is one zone's
@@ -240,9 +331,16 @@ every approved intervention already carries both curves.
 
 ---
 
-## 7. What is verified, and what is not
+## 9. What is verified, and what is not
 
 This matters more than anything else in this document.
+
+**Verified against the live OpenRouter API:** that the request this code
+builds is well-formed enough to reach authentication, and that a rejected key
+comes back through the whole stack as a 503 naming `OPENROUTER_API_KEY` rather
+than a 500. A successful completion has not been run — there is no OpenRouter
+key in this environment either — so the tool loop and the structured-output
+path are exercised against scripted responses, not against the model.
 
 **Verified, by the test suite, with no network:** the brief's byte-stability
 and its contents; availability detection and every degradation path; the cache
@@ -256,10 +354,21 @@ observation's contents; and every endpoint's behaviour with no credentials.
 The browser-side SSE parser is verified against a stream deliberately split
 mid-token.
 
-**Not verified:** the SDK call shapes in `app/ai/client.py` — the tool-runner
-loop, `messages.parse` with `output_format`, and `messages.stream` — have
-never executed against the Anthropic API, because no credentials are
-configured in the environment this was built in. They are written against the
+Also verified with no network, at the provider level: provider selection from
+`AI_PROVIDER`, the `OPENROUTER_MODEL` override, that a missing key opens no
+socket, the streaming parser against split argument fragments and keep-alive
+comments, two tools in one turn, the OpenAI-shaped tool-result round trip, the
+iteration cap, strict structured output and its local re-validation, every
+HTTP failure code, an error arriving as a 200, a mid-stream error frame, an
+unreachable host, a tool that raises, malformed tool arguments, a call to a
+tool that does not exist — and, twice over, that the proposal gate and the
+deterministic safety path are unmoved by any of it.
+
+**Not verified:** the Anthropic SDK call shapes in
+`app/ai/anthropic_provider.py` — the tool-runner loop, `messages.parse` with
+`output_format`, and `messages.stream` — have never executed against the
+Anthropic API, because no Anthropic credentials are configured in the
+environment this was built in. Nor has any successful OpenRouter completion. They are written against the
 SDK's documented surface, and the shapes were checked against the installed
 package by introspection (`tool_runner` exists on the async client and yields
 a stream per turn; `parse` takes `output_format` and `output_config` as
@@ -273,9 +382,10 @@ copilot cannot state a metric it did not fetch and every fetch is rendered;
 and it cannot silently act, because nothing in the layer can act. To try it:
 
 ```sh
-export ANTHROPIC_API_KEY=sk-ant-...     # or: ant auth login
+export AI_PROVIDER=openrouter
+export OPENROUTER_API_KEY=sk-or-v1-...  # free tier is enough for the default model
 uvicorn app.main:app --port 8000
-curl localhost:8000/v1/ai/status        # available: true
+curl localhost:8000/v1/ai/status        # available: true, provider: openrouter
 ```
 
 `GET /v1/ai/status` is the single place to check what is and is not
@@ -285,7 +395,7 @@ the screen is unaffected.
 
 ---
 
-## 8. Known limitations
+## 10. Known limitations
 
 1. **Nobody has checked the eight translations.** `review_draft()` catches a
    missing language, an over-length SMS and alarming English. It cannot tell
@@ -312,6 +422,16 @@ the screen is unaffected.
 6. **Voice input is English-tuned** (`en-IN`). The broadcast output is
    multilingual; asking the copilot a question in Hindi is not something this
    has been set up for.
+7. **A free model is a smaller model.** `openai/gpt-oss-20b:free` will follow
+   the tool contract and the panic-avoidance rules less reliably than
+   `claude-opus-5`, and its eight-language output deserves more scepticism
+   than §10.1's caveat already asks for. The architecture is unchanged either
+   way — what changes is how often the answer is good. Swapping back is one
+   environment variable.
+8. **Free endpoints are rate-limited and can queue.** The client allows two
+   minutes per request for that reason. A rate limit surfaces as a 503 saying
+   so; it does not retry, because a copilot answer an operator has stopped
+   waiting for is not worth a second call.
 
 ---
 

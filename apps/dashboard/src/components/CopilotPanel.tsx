@@ -149,6 +149,14 @@ export function CopilotPanel({ status, selectedZoneId, operator, onApproved }: P
       >
         <span className="text-xs font-medium uppercase tracking-wide text-white/40">Copilot</span>
         {unavailable && <span className="font-mono text-[10px] text-[#f2c94c]">not configured</span>}
+        {status?.available && (
+          // Which model is answering is not a detail during a demo: an
+          // operator (or a judge) should be able to see it without reading a
+          // config file.
+          <span className="truncate font-mono text-[10px] text-white/25" title={`${status.provider} · ${status.model}`}>
+            {status.model}
+          </span>
+        )}
         {busy && <span className="font-mono text-[10px] text-[#56ccf2]">thinking…</span>}
         <span className="ml-auto text-white/30">{open ? "▾" : "▸"}</span>
       </button>

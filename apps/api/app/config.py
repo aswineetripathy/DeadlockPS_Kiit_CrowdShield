@@ -15,6 +15,8 @@ from functools import lru_cache
 from pathlib import Path
 
 import yaml
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -223,7 +225,21 @@ class AIIncidentsConfig(_Model):
     coverage: float = Field(ge=0, le=1)
 
 
+class OpenRouterConfig(_Model):
+    """Non-secret OpenRouter settings. The key and the model override come
+    from the environment (`OPENROUTER_API_KEY`, `OPENROUTER_MODEL`); nothing
+    here is a credential."""
+
+    model: str
+    base_url: str
+    referer: str
+    title: str
+    timeout_seconds: float = Field(gt=0)
+
+
 class AIConfig(_Model):
+    provider: Literal["auto", "anthropic", "openrouter"] = "auto"
+    openrouter: OpenRouterConfig
     model: str
     effort: AIEffort
     max_tokens: AIMaxTokens

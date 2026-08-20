@@ -94,6 +94,11 @@ export default function App() {
               AI off
             </span>
           )}
+          {aiStatus?.available && (
+            <span className="font-mono text-[11px] text-white/30" title={`${aiStatus.provider} · ${aiStatus.model}`}>
+              {aiStatus.provider}
+            </span>
+          )}
           {alerts.length > 0 && (
             <span className="rounded bg-[#eb5757]/20 px-2 py-0.5 font-mono text-[#eb5757]">
               {alerts.length} active alert{alerts.length > 1 ? "s" : ""}

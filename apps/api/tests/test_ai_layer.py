@@ -14,6 +14,7 @@ import json
 
 import pytest
 
+from app.ai.anthropic_provider import AnthropicProvider
 from app.ai.brief import venue_brief
 from app.ai.broadcast import build_prompt, review_draft
 from app.ai.client import AIClient, AIUnavailable, ToolCall, ToolOutcome, TurnEvent
@@ -67,13 +68,21 @@ def test_the_brief_carries_no_live_state(twin, cfg):
 # ---------------------------------------------------------------------------
 
 
+def no_credentials(monkeypatch):
+    """A clean environment: neither provider configured, nothing selected."""
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "OPENROUTER_API_KEY", "OPENROUTER_MODEL", "AI_PROVIDER"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr("app.ai.anthropic_provider.credentials_present", lambda: False)
+    monkeypatch.setattr("app.ai.client._anthropic_credentials", lambda: False)
+
+
 def test_no_credentials_is_a_configuration_state_not_a_crash(cfg, monkeypatch):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
-    monkeypatch.setattr("app.ai.client._credentials_present", lambda: False)
+    no_credentials(monkeypatch)
     ai = AIClient(cfg.ai, system="brief")
     assert not ai.available
+    # Nothing was selected and nothing worked, so name both doors.
     assert "ANTHROPIC_API_KEY" in ai.unavailable_reason
+    assert "OPENROUTER_API_KEY" in ai.unavailable_reason
     with pytest.raises(AIUnavailable):
         ai.require()
 
@@ -85,9 +94,9 @@ def test_an_explicit_key_is_enough(cfg):
 def test_the_venue_brief_is_cached_and_volatile_context_is_not(cfg):
     """The cache breakpoint must sit at the end of the stable block, with any
     per-call instruction after it — the other order would invalidate the
-    prefix on every request."""
-    ai = AIClient(cfg.ai, system="brief", api_key="sk-test")
-    blocks = ai._system_blocks("t = 21.5 min")
+    prefix on every request. Anthropic-specific, so tested on that provider."""
+    provider = AnthropicProvider(cfg.ai, system="brief", api_key="sk-test")
+    blocks = provider._system_blocks("t = 21.5 min")
     assert blocks[0]["text"] == "brief"
     assert blocks[0]["cache_control"] == {"type": "ephemeral"}
     assert blocks[1]["text"] == "t = 21.5 min"
@@ -96,12 +105,12 @@ def test_the_venue_brief_is_cached_and_volatile_context_is_not(cfg):
 
 def test_every_call_site_gets_its_configured_effort(cfg):
     """PRD §8: one model everywhere, cost controlled with `effort`."""
-    ai = AIClient(cfg.ai, system="brief", api_key="sk-test")
-    common = ai._common("copilot")
+    provider = AnthropicProvider(cfg.ai, system="brief", api_key="sk-test")
+    common = provider._common("copilot")
     assert common["model"] == cfg.ai.model
     assert common["thinking"] == {"type": "adaptive"}
     assert common["output_config"]["effort"] == cfg.ai.effort.copilot
-    assert ai._common("broadcast")["output_config"]["effort"] == cfg.ai.effort.broadcast
+    assert provider._common("broadcast")["output_config"]["effort"] == cfg.ai.effort.broadcast
     assert common["fallbacks"] == "default", "a safety refusal should degrade to an answer, not to silence"
 
 
@@ -149,7 +158,7 @@ class RecordingContext:
 
 
 def tools_by_name(ctx):
-    return {t.to_dict()["name"]: t for t in build_tools(ctx)}
+    return {spec.name: spec for spec in build_tools(ctx)}
 
 
 def test_the_six_tools_of_prd_8_1_exist_with_usable_schemas():
@@ -158,10 +167,13 @@ def test_the_six_tools_of_prd_8_1_exist_with_usable_schemas():
         "get_zone_state", "get_venue_summary", "query_history",
         "run_counterfactual", "draft_broadcast", "dispatch_marshals",
     }
-    for name, tool in tools.items():
-        spec = tool.to_dict()
-        assert spec["description"].strip(), f"{name} has no description for the model to read"
-        assert spec["input_schema"]["type"] == "object"
+    for name, spec in tools.items():
+        assert spec.description.strip(), f"{name} has no description for the model to read"
+        assert spec.parameters["type"] == "object"
+        # Both providers' strict modes want these; a schema without them is
+        # accepted by one and rejected by the other.
+        assert spec.parameters["additionalProperties"] is False
+        assert isinstance(spec.parameters["required"], list)
 
 
 def test_the_tool_list_is_ordered_so_the_cache_prefix_holds():
@@ -169,13 +181,13 @@ def test_the_tool_list_is_ordered_so_the_cache_prefix_holds():
     reordered between calls would invalidate the venue brief's cache every
     time, silently."""
     ctx = RecordingContext()
-    assert [t.to_dict()["name"] for t in build_tools(ctx)] == [t.to_dict()["name"] for t in build_tools(ctx)]
+    assert [s.name for s in build_tools(ctx)] == [s.name for s in build_tools(ctx)]
 
 
 async def test_read_tools_return_live_state():
     ctx = RecordingContext()
     tools = tools_by_name(ctx)
-    result = json.loads(await tools["get_zone_state"].call({"zone_id": "Z05"}))
+    result = json.loads(await tools["get_zone_state"].handler(zone_id="Z05"))
     assert result["crs"] == 76.0
     assert ("zone_state", "Z05") in ctx.seen
 
@@ -184,7 +196,7 @@ async def test_a_counterfactual_is_a_read_despite_its_name():
     ctx = RecordingContext()
     tools = tools_by_name(ctx)
     actions = [{"type": "ONE_WAY", "target": "Z04->Z05", "params": {"direction": "rev"}}]
-    result = json.loads(await tools["run_counterfactual"].call({"zone_id": "Z05", "actions": actions}))
+    result = json.loads(await tools["run_counterfactual"].handler(zone_id="Z05", actions=actions))
     assert result["delta"]["peak_pressure_pct"] == -88.0
     assert not ctx.proposals, "simulating an action must not propose one"
 
@@ -196,13 +208,13 @@ async def test_a_state_changing_tool_returns_a_proposal_and_no_effect():
     ctx = RecordingContext()
     tools = tools_by_name(ctx)
 
-    result = json.loads(await tools["draft_broadcast"].call(
-        {"zone_id": "Z05", "intent": "move toward the Assembly Ground gate", "languages": []}
+    result = json.loads(await tools["draft_broadcast"].handler(
+        zone_id="Z05", intent="move toward the Assembly Ground gate", languages=[]
     ))
     assert result["proposed"] is True and result["sent"] is False
     assert result["proposal_id"] == ctx.proposals[0].id
 
-    result = json.loads(await tools["dispatch_marshals"].call({"zone_id": "Z05", "count": 8}))
+    result = json.loads(await tools["dispatch_marshals"].handler(zone_id="Z05", count=8))
     assert result["proposed"] is True and result["dispatched"] is False
     assert ctx.proposals[1].endpoint == "/v1/tasks"
 

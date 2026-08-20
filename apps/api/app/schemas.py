@@ -861,6 +861,7 @@ class AIStatus(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     available: bool
+    provider: str = "anthropic"  # which AIProvider is selected — anthropic | openrouter
     model: str
     reason: Optional[str] = None  # why not, when unavailable — names what to set
     languages: list[str] = Field(default_factory=list)

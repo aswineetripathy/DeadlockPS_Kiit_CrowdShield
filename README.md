@@ -12,12 +12,18 @@ the counterfactual intervention engine, and the AI layer. Phases 7–8
 (Companion completion & privacy hardening, deliverables) are not started —
 see the phase plan in the PRD for what's next.
 
-The AI layer needs an Anthropic key (`ANTHROPIC_API_KEY`, or `ant auth
-login`). Without one the server starts, says so on `GET /v1/ai/status`, shows
-**AI off** in the portal header, and every other capability is unaffected —
+The AI layer runs on either of two providers, chosen by environment:
+
+```sh
+AI_PROVIDER=openrouter  OPENROUTER_API_KEY=...   # free models, no subscription
+AI_PROVIDER=anthropic   ANTHROPIC_API_KEY=...
+```
+
+Without either the server starts, says so on `GET /v1/ai/status`, shows **AI
+off** in the portal header, and every other capability is unaffected —
 incident reports still cluster, by zone and category rather than by reading
-the text. It has **not been run against the live API here**, because no
-credentials are configured in this environment; `docs/AI_LAYER.md` §7 sets out
+the text. No successful completion has been run against either provider here,
+because neither key exists in this environment; `docs/AI_LAYER.md` §9 sets out
 exactly what that does and does not leave verified.
 
 ## What's here and working right now
@@ -69,6 +75,10 @@ exactly what that does and does not leave verified.
 - Risk-weighted A* routing where a leg costs exposure rather than distance, so
   the safest way out is not the shortest one — returned with the shortest
   route beside it and the name of the zone it declined to use
+- A pluggable AI provider — Anthropic or a free OpenRouter model — behind one
+  three-method seam, so switching is an environment variable and changes no
+  tool contract, no proposal gate, and nothing the deterministic engines can
+  see
 - A command copilot with six real tools over live state, push-to-talk voice
   in and spoken replies out, and a visible tool-call trace — so an audience
   can watch it read the venue rather than take its word for the numbers. It
@@ -103,7 +113,7 @@ exactly what that does and does not leave verified.
 | Vision worker throughput | **12.9 FPS** at 640×480 on CPU (target: ≥10) |
 | Zones under ≥2-modality corroboration | **5** (target: ≥3) |
 
-395 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
+434 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
 and production-builds clean; the mobile app type-checks clean and passes all
 21 `expo-doctor` checks.
 
@@ -177,14 +187,20 @@ results: the top two options score within 0.003 of each other, and the one the
 engine ranks second is the better choice over the full run. That, and five
 other limitations, are in `docs/INTERVENTIONS.md` §7.
 
-**The AI layer has never run against the live Anthropic API in this
-environment**, because no credentials are configured here. It is written
-against the documented SDK surface, the call shapes were checked against the
-installed package by introspection, and everything around that seam — prompts,
-tools, the proposal gate, clustering, the SSE protocol, every endpoint's
-degradation — is covered by the suite through a fake client. What that leaves
-unverified is spelled out in `docs/AI_LAYER.md` §7 rather than left for
-someone to discover.
+**No successful model completion has been run in this environment** — there
+is no Anthropic key and no OpenRouter key here. The OpenRouter transport has
+been exercised against the live API as far as authentication (a rejected key
+returns a 503 naming the variable, not a 500); everything else is covered by
+the suite, which drives the real streaming parser, tool loop and error
+handling through a mock transport rather than faking a layer higher. What
+that leaves unverified is spelled out in `docs/AI_LAYER.md` §9 rather than
+left for someone to discover.
+
+The safety system does not depend on any of it: the risk engine, the alert
+gate and the intervention engine import nothing from `app/ai/`, no simulation
+tick makes a model call, and the scored scenario is byte-identical with a
+working provider, a broken one, or none — all three asserted in
+`tests/test_ai_providers.py`.
 
 The dashboard has been driven end to end in a real browser — seek to the
 crush, read the alert, preview a counterfactual, approve it, watch the alert

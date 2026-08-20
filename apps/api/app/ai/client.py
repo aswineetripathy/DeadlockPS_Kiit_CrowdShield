@@ -1,31 +1,31 @@
 """
-The one module that talks to the Anthropic API (PRD §8).
+Provider selection, and the seam everything else in `app/ai/` depends on.
 
-Everything else in `app/ai/` — the copilot, broadcast generation, incident
-normalisation, the after-action report — depends on the narrow seam this file
-defines and never on the SDK directly. That is deliberate, and it is what
-makes the rest of the layer testable: a fake `AIClient` is a handful of lines,
-so the prompts, the tool wiring, the proposal gate, the clustering and the SSE
-protocol are all exercised by the test suite while the network is not.
+    AIProvider
+    ├── AnthropicProvider   — claude-opus-5, prompt caching, the SDK tool runner
+    └── OpenRouterProvider  — an OpenAI-compatible free model over httpx
 
-**Model and effort (PRD §8).** One model everywhere — `claude-opus-5`, with
-adaptive thinking — and cost controlled per call site with `output_config.effort`
-rather than by dropping to a weaker model. A translation into a fixed structure
-runs at `low`; the copilot reasons at `high`. Both live in `config.yaml`.
+`AIClient` is a facade: it picks one provider from the environment and
+delegates. `copilot.py`, `broadcast.py`, `reports.py` and `main.py` see the
+same three methods they always have, which is why adding a second provider
+changed none of them and none of the tool contracts.
 
-**The venue brief is cached.** It is several thousand tokens of stable venue
-description and operating rules, identical on every call, so it carries
-`cache_control: ephemeral` and is billed at roughly a tenth after the first
-request. Prompt caching is a *prefix* match, so the brief must be
-byte-identical between calls — see `app/ai/brief.py`, which is deterministic
-for that reason and for no other.
+**Selection** (`AI_PROVIDER`, and no credentials anywhere but the environment):
 
-**Availability is checked, not assumed.** A missing key is a configuration
-state, not a crash: `available` is false, every AI endpoint answers 503 with
-the name of the variable to set, and the parts of the system that have an
-honest non-AI baseline (incident clustering) keep working and say which one
-they used. An authentication failure at call time is caught and reported the
-same way, so the fast check being wrong is not a different failure mode.
+    AI_PROVIDER=openrouter   → OpenRouter, using OPENROUTER_API_KEY / OPENROUTER_MODEL
+    AI_PROVIDER=anthropic    → Anthropic, using ANTHROPIC_API_KEY
+    unset                    → whichever has credentials; Anthropic wins a tie
+
+Unset is a convenience, not a guess: it picks a provider that can actually
+work, and if neither can it reports *both* reasons, because "no credentials"
+is more useful when it says which two things it looked for.
+
+**Degradation is the same whatever is selected.** A missing key, a rejected
+key, a rate limit, an unreachable host and an upstream 500 all become
+`AIUnavailable`, which the API answers as 503 with the reason. Nothing here
+can reach the risk engine, the intervention engine, or the approval boundary —
+those modules do not import this one, in either direction, and no simulator
+tick makes a call through it.
 """
 
 from __future__ import annotations
@@ -33,320 +33,118 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Optional, TypeVar
 
 from pydantic import BaseModel
 
-from app.config import AIConfig
+from app.ai.anthropic_provider import AnthropicProvider, credentials_present as _anthropic_credentials
+from app.ai.openrouter_provider import OpenRouterProvider
+from app.ai.provider import AIProvider, AIUnavailable, ToolCall, ToolOutcome, ToolSpec, TurnEvent
 
 logger = logging.getLogger("crowdshield.ai")
 
-try:  # The SDK is a declared dependency; a missing install degrades rather than crashes.
-    import anthropic
-
-    _IMPORT_ERROR: Optional[str] = None
-except ImportError as exc:  # pragma: no cover - exercised only on a broken install
-    anthropic = None  # type: ignore[assignment]
-    _IMPORT_ERROR = str(exc)
-
 T = TypeVar("T", bound=BaseModel)
 
-# PRD §8's request shape. `server-side-fallback-2026-07-01` + `fallbacks="default"`
-# routes a safety refusal to a fallback model by category, so a crowd-safety
-# question that trips a classifier degrades to an answer rather than to
-# silence. Kept here rather than at each call site so every call has it.
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
+PROVIDERS = ("anthropic", "openrouter")
+
+# Re-exported so the rest of the layer and its tests keep importing these from
+# here, as they did when there was only one provider.
+__all__ = ["AIClient", "AIProvider", "AIUnavailable", "ToolCall", "ToolOutcome", "ToolSpec", "TurnEvent", "PROVIDERS"]
 
 
-class AIUnavailable(RuntimeError):
-    """No usable Anthropic credentials, or the API declined to serve us.
+def _requested() -> Optional[str]:
+    """`AI_PROVIDER`, or the config default, normalised. `auto` means unset."""
+    value = (os.environ.get("AI_PROVIDER") or "").strip().lower()
+    return value if value in PROVIDERS else None
 
-    Carries a message meant for an operator, not a stack trace: it names what
-    to set and where.
+
+def select_provider(cfg: Any, system: str, api_key: Optional[str] = None) -> AIProvider:
+    """Build the configured provider.
+
+    Returns a provider even when it has no credentials — an unavailable
+    provider is a first-class state that reports why, not an error to raise at
+    startup. The server must come up and serve the risk engine regardless of
+    whether anyone has configured a model.
     """
+    requested = _requested() or (cfg.provider if cfg.provider in PROVIDERS else None)
+    if requested == "openrouter":
+        return OpenRouterProvider(cfg, system)
+    if requested == "anthropic":
+        return AnthropicProvider(cfg, system, api_key=api_key)
 
-
-@dataclass(frozen=True)
-class ToolCall:
-    """A tool the model asked for, as it happened."""
-
-    id: str
-    name: str
-    input: dict[str, Any]
-
-
-@dataclass(frozen=True)
-class ToolOutcome:
-    """What that tool returned, once the runner had executed it."""
-
-    id: str
-    name: str
-    result: Any
-
-
-@dataclass(frozen=True)
-class TurnEvent:
-    """One normalised event from a copilot turn.
-
-    The SSE endpoint and the tests both consume this, not the SDK's own event
-    types, so the wire protocol the dashboard sees is defined here rather than
-    inherited from whatever the SDK happens to emit.
-    """
-
-    kind: str  # "text" | "thinking" | "tool_use" | "tool_result" | "done" | "error"
-    text: str = ""
-    tool: Optional[ToolCall] = None
-    outcome: Optional[ToolOutcome] = None
-    usage: Optional[dict[str, int]] = None
-
-
-def _credentials_present() -> bool:
-    """True when *some* credential source is configured.
-
-    Deliberately generous: the SDK resolves an API key, an auth token, or an
-    `ant auth login` profile on disk, and only the first two are visible as
-    environment variables. Guessing wrong in the permissive direction is
-    harmless — the call itself raises `AuthenticationError` and is reported
-    as unavailable either way. Guessing wrong in the strict direction would
-    tell an operator with working credentials that they have none.
-    """
-    if os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN"):
-        return True
-    profile = Path.home() / ".config" / "anthropic"
-    return profile.is_dir() and any(profile.iterdir())
+    # Unset: prefer whichever can actually work.
+    if api_key or _anthropic_credentials():
+        return AnthropicProvider(cfg, system, api_key=api_key)
+    if os.environ.get("OPENROUTER_API_KEY"):
+        return OpenRouterProvider(cfg, system)
+    return AnthropicProvider(cfg, system, api_key=api_key)
 
 
 class AIClient:
-    """Thin, typed wrapper over the three SDK calls this project makes:
-    a streaming tool-use turn, a structured parse, and a streamed document."""
+    """The seam. Holds one provider and forwards to it."""
 
-    def __init__(self, cfg: AIConfig, system: str, api_key: Optional[str] = None):
+    def __init__(self, cfg: Any, system: str, api_key: Optional[str] = None, provider: Optional[AIProvider] = None):
         self.cfg = cfg
         self.system = system
-        self._api_key = api_key
-        self._client: Any = None
+        self.provider: AIProvider = provider or select_provider(cfg, system, api_key)
 
-    # -- Availability ------------------------------------------------------
+    # -- Identity and availability ----------------------------------------
+
+    @property
+    def provider_key(self) -> str:
+        return self.provider.key
+
+    @property
+    def model(self) -> str:
+        return self.provider.model
 
     @property
     def available(self) -> bool:
-        if anthropic is None:
-            return False
-        return bool(self._api_key) or _credentials_present()
+        return self.provider.available
 
     @property
     def unavailable_reason(self) -> Optional[str]:
-        if anthropic is None:
-            return f"the `anthropic` package is not installed ({_IMPORT_ERROR})"
-        if not self.available:
-            return (
-                "no Anthropic credentials are configured — set ANTHROPIC_API_KEY "
-                "in the server's environment, or run `ant auth login`"
-            )
-        return None
+        reason = self.provider.unavailable_reason
+        if reason is None or _requested() is not None:
+            return reason
+        # Nothing was explicitly selected and nothing worked, so name both
+        # doors rather than only the one we happened to try.
+        return (
+            "no AI credentials are configured — set ANTHROPIC_API_KEY, or set "
+            "AI_PROVIDER=openrouter with OPENROUTER_API_KEY for a free model"
+        )
 
     def require(self) -> None:
         reason = self.unavailable_reason
         if reason is not None:
             raise AIUnavailable(f"AI layer unavailable: {reason}")
 
-    @property
-    def client(self) -> Any:
-        self.require()
-        if self._client is None:
-            self._client = anthropic.AsyncAnthropic(api_key=self._api_key) if self._api_key else anthropic.AsyncAnthropic()
-        return self._client
+    def describe(self) -> str:
+        state = "ready" if self.available else f"disabled — {self.unavailable_reason}"
+        return f"{self.provider_key}:{self.model} {state}"
 
-    # -- The system prompt, cached ----------------------------------------
-
-    def _system_blocks(self, extra: Optional[str] = None) -> list[dict[str, Any]]:
-        """The stable venue brief with a cache breakpoint on it, plus any
-        per-call instruction *after* the breakpoint.
-
-        Order matters: anything volatile placed before the breakpoint would
-        invalidate the cached prefix on every request and quietly turn a 90%
-        discount into full price. `usage.cache_read_input_tokens` on the
-        response is how that stays checkable.
-        """
-        blocks: list[dict[str, Any]] = [
-            {"type": "text", "text": self.system, "cache_control": {"type": "ephemeral"}}
-        ]
-        if extra:
-            blocks.append({"type": "text", "text": extra})
-        return blocks
-
-    def _common(self, site: str) -> dict[str, Any]:
-        return {
-            "model": self.cfg.model,
-            "thinking": {"type": "adaptive"},
-            "output_config": {"effort": getattr(self.cfg.effort, site)},
-            "betas": [FALLBACK_BETA],
-            "fallbacks": "default",
-        }
-
-    # -- The three calls ---------------------------------------------------
+    # -- The three calls, forwarded ---------------------------------------
 
     async def stream_turn(
         self,
         messages: list[dict[str, Any]],
-        tools: list[Any],
+        tools: list[ToolSpec],
         instruction: Optional[str] = None,
     ) -> AsyncIterator[TurnEvent]:
-        """One copilot turn, driven by the SDK's tool runner (PRD §8.1).
-
-        The runner owns the request → execute → loop cycle; each iteration
-        yields the stream for one model turn, which is where the text deltas
-        and the tool-call trace come from. Approval is *not* handled here — a
-        state-changing tool returns a proposal instead of performing the
-        action, so there is no effect for a gate to intercept. See
-        `app/ai/tools.py`.
-        """
         self.require()
-        common = self._common("copilot")
-        try:
-            runner = self.client.beta.messages.tool_runner(
-                max_tokens=self.cfg.max_tokens.copilot,
-                system=self._system_blocks(instruction),
-                messages=messages,
-                tools=tools,
-                max_iterations=self.cfg.copilot_max_iterations,
-                stream=True,
-                **common,
-            )
-            seen_tools: dict[str, ToolCall] = {}
-            usage: dict[str, int] = {}
-            async for stream in runner:
-                async for event in stream:
-                    for turn_event in _translate(event, seen_tools):
-                        yield turn_event
-                final = await stream.get_final_message()
-                usage = _usage(final)
-                for block in final.content:
-                    if getattr(block, "type", None) == "tool_use":
-                        seen_tools[block.id] = ToolCall(id=block.id, name=block.name, input=dict(block.input))
-                response = runner.generate_tool_call_response()
-                if response is not None:
-                    for outcome in _outcomes(response, seen_tools):
-                        yield TurnEvent(kind="tool_result", outcome=outcome)
-            yield TurnEvent(kind="done", usage=usage)
-        except Exception as exc:  # noqa: BLE001 - normalised into one wire event
-            raise _translate_error(exc) from exc
+        async for event in self.provider.stream_turn(messages, tools, instruction):
+            yield event
 
     async def parse(self, prompt: str, schema: type[T], site: str, instruction: Optional[str] = None) -> T:
-        """A structured, validated object rather than prose to regex (PRD §8.2).
-
-        `output_format` and `output_config` are separate parameters on the
-        Python SDK — PRD §8.2's sketch folds the schema into `output_config`,
-        which is the raw-HTTP shape, not this one.
-        """
         self.require()
-        try:
-            response = await self.client.messages.parse(
-                max_tokens=getattr(self.cfg.max_tokens, site),
-                system=self._system_blocks(instruction),
-                messages=[{"role": "user", "content": prompt}],
-                output_format=schema,
-                model=self.cfg.model,
-                thinking={"type": "adaptive"},
-                output_config={"effort": getattr(self.cfg.effort, site)},
-            )
-        except Exception as exc:  # noqa: BLE001
-            raise _translate_error(exc) from exc
-        parsed = response.parsed_output
-        if parsed is None:
-            raise AIUnavailable(f"the model returned no parsable {schema.__name__} (stop_reason={response.stop_reason})")
-        return parsed
+        return await self.provider.parse(prompt, schema, site, instruction)
 
     async def stream_text(self, prompt: str, site: str, instruction: Optional[str] = None) -> AsyncIterator[str]:
-        """A long document, streamed (PRD §8.4). Streaming is not decoration
-        here: a 32k-token report on a non-streaming request is a good way to
-        find the SDK's HTTP timeout."""
         self.require()
-        try:
-            async with self.client.messages.stream(
-                max_tokens=getattr(self.cfg.max_tokens, site),
-                system=self._system_blocks(instruction),
-                messages=[{"role": "user", "content": prompt}],
-                model=self.cfg.model,
-                thinking={"type": "adaptive"},
-                output_config={"effort": getattr(self.cfg.effort, site)},
-            ) as stream:
-                async for chunk in stream.text_stream:
-                    yield chunk
-        except Exception as exc:  # noqa: BLE001
-            raise _translate_error(exc) from exc
+        async for chunk in self.provider.stream_text(prompt, site, instruction):
+            yield chunk
 
-
-# ---------------------------------------------------------------------------
-# SDK event/error translation — everything below turns SDK shapes into ours
-# ---------------------------------------------------------------------------
-
-
-def _translate(event: Any, seen: dict[str, ToolCall]) -> list[TurnEvent]:
-    kind = getattr(event, "type", None)
-    if kind == "content_block_delta":
-        delta = event.delta
-        if getattr(delta, "type", None) == "text_delta":
-            return [TurnEvent(kind="text", text=delta.text)]
-        if getattr(delta, "type", None) == "thinking_delta":
-            return [TurnEvent(kind="thinking", text=delta.thinking)]
-    elif kind == "content_block_start":
-        block = event.content_block
-        if getattr(block, "type", None) == "tool_use":
-            call = ToolCall(id=block.id, name=block.name, input={})
-            seen[block.id] = call
-            return [TurnEvent(kind="tool_use", tool=call)]
-    return []
-
-
-def _outcomes(response: Any, seen: dict[str, ToolCall]) -> list[ToolOutcome]:
-    """The runner's tool-result message, turned back into per-tool outcomes so
-    the dashboard can show what each call actually returned — PRD §8.1's
-    visible trace, which is what lets an audience see the copilot reading real
-    state instead of confabulating it."""
-    content = response.get("content") if isinstance(response, dict) else getattr(response, "content", None)
-    outcomes: list[ToolOutcome] = []
-    for block in content or []:
-        block_type = block.get("type") if isinstance(block, dict) else getattr(block, "type", None)
-        if block_type != "tool_result":
-            continue
-        use_id = block.get("tool_use_id") if isinstance(block, dict) else getattr(block, "tool_use_id", "")
-        result = block.get("content") if isinstance(block, dict) else getattr(block, "content", None)
-        call = seen.get(use_id)
-        outcomes.append(ToolOutcome(id=use_id, name=call.name if call else "", result=result))
-    return outcomes
-
-
-def _usage(message: Any) -> dict[str, int]:
-    usage = getattr(message, "usage", None)
-    if usage is None:
-        return {}
-    return {
-        field: int(value)
-        for field in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-        if isinstance(value := getattr(usage, field, None), int)
-    }
-
-
-def _translate_error(exc: Exception) -> Exception:
-    """Turn an SDK failure into something an operator can act on.
-
-    Auth and permission failures become `AIUnavailable` — they mean the same
-    thing to a control room as a missing key, and answering them with a 500
-    would say "the system is broken" about a configuration problem. Rate
-    limits and outages stay distinct: those are worth retrying.
-    """
-    if anthropic is None:  # pragma: no cover
-        return exc
-    if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
-        return AIUnavailable(
-            "AI layer unavailable: the Anthropic API rejected these credentials — "
-            "check ANTHROPIC_API_KEY on the server"
-        )
-    if isinstance(exc, anthropic.RateLimitError):
-        return AIUnavailable("AI layer rate-limited — retry in a moment")
-    if isinstance(exc, anthropic.APIConnectionError):
-        return AIUnavailable("AI layer unreachable — the server could not connect to the Anthropic API")
-    return exc
+    async def aclose(self) -> None:
+        closer = getattr(self.provider, "aclose", None)
+        if closer is not None:
+            await closer()

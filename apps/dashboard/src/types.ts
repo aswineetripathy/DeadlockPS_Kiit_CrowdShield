@@ -378,6 +378,8 @@ export interface SafeRoute {
 
 export interface AIStatus {
   available: boolean;
+  /** Which AIProvider the server selected — "anthropic" or "openrouter". */
+  provider: string;
   model: string;
   /** Why not, when unavailable — names the variable to set. */
   reason: string | null;

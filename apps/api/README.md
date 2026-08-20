@@ -16,7 +16,9 @@ Three companion write-ups:
   multilingual broadcast, incident clustering, and §7's account of what is
   verified without credentials and what is not
 
-The AI layer needs `ANTHROPIC_API_KEY` (or `ant auth login`). Without it the
+The AI layer runs on Anthropic or on a free OpenRouter model, selected with
+`AI_PROVIDER` plus that provider's key (`ANTHROPIC_API_KEY`, or
+`OPENROUTER_API_KEY` with an optional `OPENROUTER_MODEL`). Without either the
 server runs normally and `GET /v1/ai/status` says what is missing.
 
 ## Run
@@ -35,7 +37,7 @@ uvicorn app.main:app --reload --port 8000
 pytest tests/ -v
 ```
 
-395 tests. The twin graph (connectivity, the East-Corridor cut-vertex
+434 tests. The twin graph (connectivity, the East-Corridor cut-vertex
 invariant the scripted scenario depends on), the CTM engine (congestion
 timing, population conservation, event application, reset correctness, and the
 calibrated kinematics it emits), the risk engine (the score and its
@@ -109,9 +111,12 @@ which is how the venue's East-Corridor-as-bottleneck geometry stays exact
   factor decomposition, risk levels with hysteresis, Time-To-Critical
 - `app/alerting.py` — the three-gate alert filter and the alert lifecycle
 - `app/tasks.py` — marshal dispatch and the forward-only task lifecycle
-- `app/ai/` — the AI layer (PRD §8). `client.py` is the *only* module that
-  touches the Anthropic SDK, which is what lets the rest be tested without a
-  network; `brief.py` builds the cached, byte-stable system prompt;
+- `app/ai/` — the AI layer (PRD §8). `provider.py` defines the provider
+  contract and the vendor-neutral `ToolSpec`; `anthropic_provider.py` and
+  `openrouter_provider.py` are the two implementations and the only modules
+  that touch a vendor API; `client.py` selects one from the environment and
+  forwards to it, which is what lets the rest be tested without a network;
+  `brief.py` builds the cached, byte-stable system prompt;
   `tools.py` the six copilot tools and the proposal gate; `copilot.py` the
   turn and its SSE protocol; `broadcast.py` the eight-language generation;
   `reports.py` normalisation and the after-action report

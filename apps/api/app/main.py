@@ -241,14 +241,12 @@ async def lifespan(app: FastAPI):
     state.copilot = Copilot(state.ai, state.pipeline.proposals)
     logger.info("Loaded %s", state.twin.summary())
     logger.info("Loaded scenario '%s'", scenario.name)
-    if state.ai.available:
-        logger.info("AI layer ready — %s", state.cfg.ai.model)
-    else:
-        logger.warning("AI layer disabled — %s", state.ai.unavailable_reason)
+    logger.info("AI layer: %s", state.ai.describe())
 
     task = asyncio.create_task(_tick_loop())
     yield
     task.cancel()
+    await state.ai.aclose()
 
 
 async def _broadcast_alerts(events: list[AlertEvent]) -> None:
@@ -793,7 +791,8 @@ def ai_status() -> AIStatus:
     available = state.ai.available
     return AIStatus(
         available=available,
-        model=state.cfg.ai.model,
+        provider=state.ai.provider_key,
+        model=state.ai.model,
         reason=state.ai.unavailable_reason,
         languages=list(state.cfg.ai.languages),
         capabilities={
