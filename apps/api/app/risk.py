@@ -169,6 +169,11 @@ class ZoneForecast:
     # the persistence window fills, same as `peak_crs`/`ttc_min` — a forecast
     # this module would not itself trust is not one to draw as a line either.
     trajectory: list[tuple[float, float, float]] = field(default_factory=list)
+    # Peak sustained crowd pressure over the horizon, s^-2. The quantity
+    # PRD §7.2 ranks counterfactuals on ("Delta peak_pressure_reduction") —
+    # tracked here rather than re-derived from `trajectory` so the two can
+    # never disagree.
+    peak_pressure: float = 0.0
 
 
 class Forecaster(Protocol):

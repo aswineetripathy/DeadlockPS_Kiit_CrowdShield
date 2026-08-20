@@ -17,7 +17,7 @@ export default function App() {
   const [twinError, setTwinError] = useState<string | null>(null);
   const [view, setView] = useState<View>("command");
   const [selectedZoneId, setSelectedZoneId] = useState<string | null>(null);
-  const { zones, alerts, feed, sim, status } = useLiveStream();
+  const { zones, alerts, recommendations, actionSeq, feed, sim, status } = useLiveStream();
 
   useEffect(() => {
     api.getTwin().then(setTwin).catch((e) => setTwinError(String(e)));
@@ -73,7 +73,16 @@ export default function App() {
       <AlertCards alerts={alerts} twin={twin} onSelectZone={selectZone} />
 
       {view === "command" && (
-        <CommandView twin={twin} zones={zones} feed={feed} selectedZoneId={selectedZoneId} onSelectZone={setSelectedZoneId} />
+        <CommandView
+          twin={twin}
+          zones={zones}
+          feed={feed}
+          recommendations={recommendations}
+          actionSeq={actionSeq}
+          simTMin={sim?.t_min ?? null}
+          selectedZoneId={selectedZoneId}
+          onSelectZone={setSelectedZoneId}
+        />
       )}
       {view === "analytics" && <AnalyticsView twin={twin} zones={zones} />}
       {view === "incidents" && <IncidentsView twin={twin} onSelectZone={selectZone} />}

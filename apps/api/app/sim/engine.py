@@ -142,17 +142,26 @@ class CTMEngine:
         # replay after the barricade event would start from a twin that's
         # already "closed" (PRD §11.3's /v1/sim/control seek/reset would be
         # silently wrong without this).
-        self._edge_snapshot = {eid: (e.state, e.counterflow_ratio) for eid, e in twin.edges.items()}
+        self._edge_snapshot = {eid: (e.state, e.counterflow_ratio, e.specific_flow) for eid, e in twin.edges.items()}
         self._gate_snapshot = {gid: g.state for gid, g in twin.gates.items()}
         self._baseline_discharge = self._precompute_baseline_discharge()
+        # Set by the intervention engine (Phase 5) — see set_inbound_fallbacks
+        # and pin() below.
+        self._inbound_fallbacks: dict[str, list[str]] = {}
+        self._pinned: set[str] = set()
+        self._arrival_scale: dict[str, float] = {}
 
     def reset(self) -> None:
         self.state = SimState(occupancy={zid: {"inbound": 0.0, "outbound": 0.0} for zid in self.twin.zone_ids()})
-        for eid, (state, ratio) in self._edge_snapshot.items():
+        for eid, (state, ratio, flow) in self._edge_snapshot.items():
             self.twin.edges[eid].state = state
             self.twin.edges[eid].counterflow_ratio = ratio
+            self.twin.edges[eid].specific_flow = flow
         for gid, state in self._gate_snapshot.items():
             self.twin.gates[gid].state = state
+        self._inbound_fallbacks = {}
+        self._pinned = set()
+        self._arrival_scale = {}
 
     # -- Reconfiguration (used by the forecaster and, in Phase 5, by the
     # counterfactual sweep: same engine, different starting state) ----------
@@ -165,6 +174,86 @@ class CTMEngine:
         self.scenario = scenario
         self._arrivals_by_gate = self._group_arrivals()
         self.state.applied_events = set()
+
+    def set_inbound_fallbacks(self, fallbacks: dict[str, list[str]]) -> None:
+        """Where the *inbound* population is directed when its way forward is
+        blocked, per zone.
+
+        The venue's pilgrimage routing (`INBOUND_NEXT`) is where people are
+        trying to go, and it is deliberately not a function of the venue's
+        state: a crowd heading for the sanctum does not spontaneously turn
+        around when the passage ahead closes. That is not a modelling
+        shortcut, it is the mechanism — people at the back keep pushing
+        forward because they cannot see the barricade, which is precisely why
+        a blocked corridor becomes a crush rather than a queue.
+
+        Turning a packed crowd around takes marshals, announcements and
+        somewhere to send them, and that is exactly what an intervention
+        supplies. So these destinations are a **fallback, not an addition**:
+        they are used only by a population with no passable primary
+        destination left. A zone that is still flowing normally ignores them
+        entirely, which is what stops "open Emergency Exit E3" from draining
+        a courtyard that was never in trouble and over-crediting itself for
+        it.
+
+        Never touches `_baseline_discharge` or the flow axis, both of which
+        describe the venue as designed.
+        """
+        self._inbound_fallbacks = {zid: list(dests) for zid, dests in fallbacks.items() if dests}
+
+    def set_arrival_scale(self, scale: dict[str, float]) -> None:
+        """Per-entry-gate multipliers on the scenario's arrival rates.
+
+        The scenario says how many people show up; an intervention can change
+        that without the venue's configuration changing at all — a broadcast
+        asking people to stay away is exactly that (PRD §7.1's "-10% arrival
+        rate to zone"). Kept separate from the arrival profile so the scenario
+        stays the authored ground truth and the intervention stays visible as
+        a modifier on top of it.
+        """
+        self._arrival_scale = {g: f for g, f in scale.items() if f != 1.0}
+
+    @property
+    def arrival_scale(self) -> dict[str, float]:
+        return dict(self._arrival_scale)
+
+    @property
+    def inbound_fallbacks(self) -> dict[str, list[str]]:
+        return {zid: list(dests) for zid, dests in self._inbound_fallbacks.items()}
+
+    @property
+    def relief_edges(self) -> set[str]:
+        """Passages the venue was built with but does not normally use.
+
+        `EdgeState == "closed"` means two very different things, and only one
+        of them is an operator's to change. A passage that is closed in the
+        venue's *design* — the West Lawn link, the East Corridor's relief link
+        to the assembly ground — is a relief route somebody can be sent to
+        unlock. A passage that is closed because a scenario event closed it is
+        a barricade that collapsed, and offering "re-open the East Corridor"
+        as a recommended intervention would be offering to undo a structural
+        failure. The construction-time snapshot is what tells the two apart.
+        """
+        return {eid for eid, snap in self._edge_snapshot.items() if snap[0] == "closed"}
+
+    def pin(self, target_ids: set[str]) -> None:
+        """Edge/gate ids an operator has taken manual control of.
+
+        A scenario is a script for what the world does when nobody
+        intervenes. Once an operator has made the East Corridor one-way, the
+        scripted "people push back against the arriving crowd" event on that
+        same passage is not a fact the intervention has to survive — it is a
+        consequence the intervention prevented. Replaying it anyway would let
+        the script silently undo an approved action, which would make every
+        predicted-vs-actual comparison in the ledger a lie. Pinned targets
+        keep their operator-set configuration; scenario events aimed at them
+        are consumed and skipped.
+        """
+        self._pinned |= set(target_ids)
+
+    @property
+    def pinned(self) -> set[str]:
+        return set(self._pinned)
 
     def seed(self, occupancy: dict[str, dict[str, float]], t_min: float = 0.0) -> None:
         """Start from someone else's crowd. Copied, not aliased — a forecast
@@ -201,7 +290,7 @@ class CTMEngine:
                 rate = r
             else:
                 break
-        return rate
+        return rate * self._arrival_scale.get(gate_id, 1.0)
 
     def _precompute_baseline_discharge(self) -> dict[str, dict[str, float]]:
         """Per zone and population, the flow the venue was *designed* to let
@@ -214,7 +303,7 @@ class CTMEngine:
         whereas the East Corridor's onward passage was — so when a barricade
         closes it, the demand it used to carry becomes *unserved*, which is
         exactly the quantity `frustration` measures below."""
-        baseline_state = {eid: st for eid, (st, _) in self._edge_snapshot.items()}
+        baseline_state = {eid: snap[0] for eid, snap in self._edge_snapshot.items()}
         discharge: dict[str, dict[str, float]] = {}
         for zid in self.twin.zone_ids():
             per_pop: dict[str, float] = {}
@@ -270,6 +359,8 @@ class CTMEngine:
             self.state.applied_events.add(i)
 
     def _apply_event(self, ev: ScenarioEvent) -> None:
+        if (ev.edge or ev.gate) in self._pinned:
+            return  # under operator control — see pin()
         if ev.type == "edge_state" and ev.edge and ev.state:
             self.twin.edges[ev.edge].state = ev.state  # type: ignore[assignment]
         elif ev.type == "gate_state" and ev.gate and ev.state:
@@ -292,6 +383,10 @@ class CTMEngine:
                 if available <= 0:
                     continue
                 candidates = [d for d in table.get(zid, []) if self._passable(zid, d)]
+                if not candidates and pop == "inbound":
+                    # Nowhere left to go: an intervention may have told these
+                    # people where to go instead — see set_inbound_fallbacks.
+                    candidates = [d for d in self._inbound_fallbacks.get(zid, []) if self._passable(zid, d)]
                 if not candidates:
                     continue
                 caps = {d: self._leg_capacity_pps(zid, d) * dt for d in candidates}

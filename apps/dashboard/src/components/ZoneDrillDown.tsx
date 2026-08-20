@@ -2,26 +2,50 @@ import { useEffect, useState } from "react";
 import { CartesianGrid, Line, ComposedChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api } from "../lib/api";
 import { DRIVER_COLOR, DRIVER_LABEL, LEVEL_COLOR, LEVEL_LABEL, levelOf, SOURCE_KIND_COLOR, sourceKind } from "../lib/risk";
-import type { TwinVenue, ZoneForecast, ZoneState } from "../types";
+import type { ForecastPoint, TwinVenue, ZoneForecast, ZoneState } from "../types";
 
 const POLL_MS = 4000;
+
+/** A counterfactual curve drawn over the live one (PRD task 5.6, §7.4).
+ *
+ * `anchorSimMin` is the scenario time the projection was run from, which is
+ * not necessarily now: a preview was computed when the sweep ran, and an
+ * approved intervention's promise was made minutes ago. Both trajectories
+ * are "minutes ahead of their own anchor", so shifting by the elapsed time
+ * is what lands them on the live chart's axis — and it is what lets an
+ * operator watch the actual curve track (or miss) the promised one instead
+ * of comparing two graphs side by side. */
+export interface CurveOverlay {
+  kind: "preview" | "promised";
+  anchorSimMin: number;
+  points: ForecastPoint[];
+}
 
 interface Props {
   twin: TwinVenue;
   zoneId: string | null;
   zones: Record<string, ZoneState>;
+  overlay?: CurveOverlay | null;
+  simTMin?: number | null;
 }
 
 interface ChartPoint {
   x: number; // minutes relative to now — negative is history, positive is forecast
   actual?: number;
   predicted?: number;
+  preview?: number;
+  promised?: number;
 }
+
+const OVERLAY_STYLE = {
+  preview: { color: "#56ccf2", label: "if approved" },
+  promised: { color: "#3ddc84", label: "promised" },
+} as const;
 
 /** PRD §9.1 task 4.4 — "never cut": the driver decomposition is the visual
  * proof of the entire technical thesis. Everything here traces to a number
  * the risk engine actually computed; nothing is estimated on the client. */
-export function ZoneDrillDown({ twin, zoneId, zones }: Props) {
+export function ZoneDrillDown({ twin, zoneId, zones, overlay = null, simTMin = null }: Props) {
   const [history, setHistory] = useState<ZoneState[]>([]);
   const [forecast, setForecast] = useState<ZoneForecast | null>(null);
 
@@ -71,7 +95,14 @@ export function ZoneDrillDown({ twin, zoneId, zones }: Props) {
     x: p.t_min_ahead,
     predicted: p.crs,
   }));
-  const chartData = [...actualPoints, bridge, ...predictedPoints].sort((a, b) => a.x - b.x);
+  const earliest = actualPoints.length ? actualPoints[0].x : 0;
+  const shift = overlay && simTMin !== null ? simTMin - overlay.anchorSimMin : 0;
+  const overlayPoints: ChartPoint[] = (overlay?.points ?? [])
+    .map((p) => ({ x: p.t_min_ahead - shift, value: p.crs }))
+    .filter((p) => p.x >= earliest)
+    .map(({ x, value }) => (overlay!.kind === "preview" ? { x, preview: value } : { x, promised: value }));
+
+  const chartData = [...actualPoints, bridge, ...predictedPoints, ...overlayPoints].sort((a, b) => a.x - b.x);
 
   return (
     <div className="flex h-full flex-col overflow-y-auto p-4">
@@ -116,7 +147,11 @@ export function ZoneDrillDown({ twin, zoneId, zones }: Props) {
               labelFormatter={(v) => (typeof v !== "number" ? "" : v === 0 ? "now" : `${v > 0 ? "+" : ""}${v.toFixed(1)} min`)}
               formatter={(value, key) => [
                 typeof value === "number" ? Math.round(value) : value,
-                key === "actual" ? "actual CRS" : "predicted CRS",
+                key === "actual"
+                  ? "actual CRS"
+                  : key === "predicted"
+                    ? "predicted CRS"
+                    : `${OVERLAY_STYLE[key as "preview" | "promised"].label} CRS`,
               ]}
             />
             <ReferenceLine x={0} stroke="#ffffff2a" strokeDasharray="2 2" />
@@ -131,6 +166,17 @@ export function ZoneDrillDown({ twin, zoneId, zones }: Props) {
               dot={false}
               isAnimationActive={false}
             />
+            {overlay && (
+              <Line
+                type="monotone"
+                dataKey={overlay.kind}
+                stroke={OVERLAY_STYLE[overlay.kind].color}
+                strokeWidth={2}
+                strokeDasharray="5 3"
+                dot={false}
+                isAnimationActive={false}
+              />
+            )}
           </ComposedChart>
         </ResponsiveContainer>
         <div className="flex items-center gap-3 px-1 text-[10px] text-white/40">
@@ -140,6 +186,15 @@ export function ZoneDrillDown({ twin, zoneId, zones }: Props) {
           <span className="flex items-center gap-1">
             <span className="h-0.5 w-3 border-t border-dashed border-white/60" /> predicted
           </span>
+          {overlay && (
+            <span className="flex items-center gap-1" style={{ color: OVERLAY_STYLE[overlay.kind].color }}>
+              <span
+                className="h-0.5 w-3 border-t border-dashed"
+                style={{ borderColor: OVERLAY_STYLE[overlay.kind].color }}
+              />
+              {OVERLAY_STYLE[overlay.kind].label}
+            </span>
+          )}
         </div>
       </div>
 

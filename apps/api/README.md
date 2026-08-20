@@ -1,13 +1,17 @@
 # CrowdShield Core
 
 FastAPI backend. Serves the digital twin, runs the Cell Transmission Model
-crowd simulator, fuses observations into per-zone state, scores crush risk,
-gates alerts, and streams all of it live over WebSocket. Real sensor fusion
-(mesh/vision), the intervention engine, and the AI layer are later phases —
-see `docs/PRD.md`.
+crowd simulator, fuses phone-mesh, vision and simulator observations into
+per-zone state, scores crush risk, gates alerts, ranks counterfactual
+interventions, routes people around danger, and streams all of it live over
+WebSocket. The AI layer is a later phase — see `docs/PRD.md`.
 
-The risk model, its calibration and its measured behaviour are written up in
-[`docs/RISK_MODEL.md`](../../docs/RISK_MODEL.md).
+Two companion write-ups, both reproducible from `scripts/replay.py`:
+
+- [`docs/RISK_MODEL.md`](../../docs/RISK_MODEL.md) — how risk is scored, how
+  it is calibrated, and what it measures
+- [`docs/INTERVENTIONS.md`](../../docs/INTERVENTIONS.md) — the counterfactual
+  engine, its ranking function, and what approving an option actually does
 
 ## Run
 
@@ -25,12 +29,16 @@ uvicorn app.main:app --reload --port 8000
 pytest tests/ -v
 ```
 
-95 tests. The twin graph (connectivity, the East-Corridor cut-vertex invariant
-the scripted scenario depends on), the CTM engine (congestion timing,
-population conservation, event application, reset correctness, and the
+331 tests. The twin graph (connectivity, the East-Corridor cut-vertex
+invariant the scripted scenario depends on), the CTM engine (congestion
+timing, population conservation, event application, reset correctness, and the
 calibrated kinematics it emits), the risk engine (the score and its
 decomposition, level hysteresis, both TTC estimators), the alert gate
-(persistence, corroboration, hysteresis, lifecycle), and the HTTP/WS surface.
+(persistence, corroboration, hysteresis, lifecycle), the privacy gate and
+both sensing lanes, the intervention engine (action legality, twin effects,
+venue-wide ranking, the approval fan-out), risk-weighted routing (including
+that A\*'s heuristic is admissible and its answer matches an exhaustive
+search), and the HTTP/WS surface.
 
 `tests/test_scenarios.py` replays both full scenarios through the real
 pipeline and asserts the two numbers Phase 2 is judged on — alert lead time on
@@ -44,9 +52,13 @@ measuring them.
 python scripts/replay.py                          # the surge — lead time
 python scripts/replay.py --scenario busy-but-safe # the control — false alarms
 python scripts/replay.py --trace --zone Z05       # per-minute trace
+python scripts/replay.py --multimodal             # + mesh/vision lanes
+python scripts/replay.py --intervene Z05@21.5     # sweep, approve #1, measure
 ```
 
-Same pipeline the server runs, headless, with timings.
+Same pipeline the server runs, headless, with timings. `--intervene` runs the
+counterfactual sweep at a chosen moment, approves a ranked option, and reports
+what was predicted against what actually happened (PRD §7.4).
 
 ## Regenerating the venue
 
@@ -78,13 +90,24 @@ which is how the venue's East-Corridor-as-bottleneck geometry stays exact
 - `app/sim/loader.py` — scenario YAML loader, validates gate/edge references
   against the live twin at load time
 - `app/sim/propagate.py` — CTM forward propagation over a private copy of the
-  twin: the causal TTC estimator, and the machinery Phase 5's counterfactual
-  sweep is built on
+  twin. `Projector.project()` is *one* code path with two readers: the causal
+  TTC estimator, and every counterfactual the intervention engine runs — a
+  candidate action is a `Reconfiguration` handed to the same function
 - `app/store.py` — in-memory fused state + history ring buffer; the ingest
   function every sensing lane goes through (`ingest_observations`)
 - `app/risk.py` — the per-zone state vector, the Crush Risk Score and its
   factor decomposition, risk levels with hysteresis, Time-To-Critical
 - `app/alerting.py` — the three-gate alert filter and the alert lifecycle
+- `app/interventions.py` — the counterfactual engine (PRD §7): the legal
+  action space enumerated from live twin state, one mutation function used by
+  both the sweep and the approval, venue-wide ranking, and the execution
+  fan-out
+- `app/routing.py` — risk-weighted A* (PRD §4.4), with an admissible
+  free-flow-time heuristic and the shortest route returned alongside for
+  comparison
+- `app/tasks.py` — marshal dispatch and the forward-only task lifecycle
+- `app/ledger.py` — the append-only SHA-256 hash chain behind `/v1/audit`
+- `app/incidents.py` — citizen/marshal reports and their status workflow
 - `app/pipeline.py` — the tick path (fuse → score → gate → publish), shared by
   the live server and the headless replay tool so measurements mean something
 - `app/main.py` — the FastAPI app, WS hub, background tick loop, sim control
@@ -127,6 +150,29 @@ Scenarios in `data/scenarios/`:
    you always pressed play and the next tick corrected it. It stopped being
    invisible the moment a scrubbed, paused venue could hold an open RED alert
    over an all-green map.
+
+5. **The live forecast did not inherit an approved intervention's routing.**
+   `Projector.project()` re-synced edge and gate state from the live twin
+   before every projection, but reset the CTM engine's inbound fallbacks to
+   whatever the *candidate* supplied — which, for the live forecast, is
+   nothing. So after an operator approved "open Emergency Exit E3", the twin
+   was correctly reconfigured and the corridor correctly drained to CRS 2.3,
+   while the forecast kept projecting a peak of 74.5 for a crush that could no
+   longer happen, and held the alert open over it. Found by watching an alert
+   refuse to close in an end-to-end run, not by a test. Fixed by layering a
+   candidate's fallbacks *on top of* the live engine's rather than replacing
+   them; regression test added
+   (`test_the_forecast_projects_the_venue_as_the_intervention_left_it`).
+6. **`Twin.sync_configuration_from` did not copy `specific_flow`** — caught
+   before it could bite, but worth recording because of how quiet it would
+   have been. The counterfactual sweep restores its scratch twin to live
+   configuration between candidates, and until Phase 5 nothing ever mutated a
+   passage's capacity basis, so copying state and counterflow was enough.
+   `DEPLOY_MARSHALS` multiplies `specific_flow` by 1.12; without the fix, one
+   marshal candidate's +12% would have leaked into every candidate ranked
+   after it and silently inflated the rest of the sweep. The lesson generalises:
+   a "sync the configuration" helper has to cover *every* mutable field, not
+   the ones today's callers happen to touch.
 
 The `test_population_is_conserved` test also had to be corrected once bug #1
 was fixed: it assumed no one ever exits the venue, which stopped being true

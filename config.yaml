@@ -111,7 +111,52 @@ twin:
   specific_flow: 1.3 # persons / m / s
   walking_speed: 1.34 # m/s free-flow
 
-routing: { alpha_risk: 3.0, beta_counterflow: 1.5, gamma_queue: 1.0 } # Phase 5
+# Risk-weighted A* (PRD §4.4). cost(edge) = walk_time * (1 + alpha*CRS/100)
+#   * (1 + beta*counterflow) + gamma*queue_delay. This is what makes the
+# safest route differ from the shortest one.
+routing: { alpha_risk: 3.0, beta_counterflow: 1.5, gamma_queue: 1.0 }
+
+interventions: # PRD §7 — the counterfactual engine
+  # PRD §7.2's ranking function, verbatim. These are the only four things the
+  # engine is allowed to care about, and an operator who disagrees with the
+  # trade-off can change it here rather than in code.
+  weights: { peak_pressure: 0.45, ttc: 0.30, exposure: 0.15, cost: 0.10 }
+
+  # Effect coefficients (PRD §7.1). **These are estimates drawn from crowd-
+  # management practice, not measurements**, and the UI labels them as such.
+  marshal_throughput_gain: 0.12 # +12% edge throughput in the marshalled zone
+  marshal_counterflow_drop: 0.20 # -20% kappa on its passages
+  marshal_squad_size: 8 # marshals dispatched per DEPLOY_MARSHALS action
+  broadcast_arrival_drop: 0.10 # -10% arrival rate at gates feeding the zone
+
+  # Metering rates enumerated per open entry gate, as fractions of its
+  # max throughput. Two points, not a sweep: the candidate list is meant to be
+  # readable by a human under time pressure, and the CTM's response to
+  # metering is monotone, so intermediate rates add candidates without adding
+  # information.
+  meter_fractions: [0.5, 0.25]
+
+  upstream_hops: 3 # how far up the inbound routing to look for relevant actions
+  top_n: 3 # ranked options returned (PRD §7.2 "return top_3 ranked")
+  pair_from_top: 3 # singles combined pairwise (PRD §7.2 "top-3 pairwise combinations")
+  # Below this score an option is not worth an operator's attention; it is
+  # still returned by /v1/interventions/simulate if asked for explicitly.
+  min_score: 0.02
+
+  # Operational cost of each action type, 0-1: how much it costs the venue in
+  # disruption, public order and reversibility, independent of whether it
+  # works. CLOSE_GATE turns arrivals away at the door and
+  # OPEN_EMERGENCY_EXIT is an incident in its own right, so both are
+  # expensive; a broadcast is nearly free.
+  cost:
+    OPEN_GATE: 0.20
+    CLOSE_GATE: 0.70
+    METER_GATE: 0.35
+    ONE_WAY: 0.45
+    OPEN_EMERGENCY_EXIT: 0.60
+    DIVERT: 0.40
+    DEPLOY_MARSHALS: 0.25
+    BROADCAST: 0.05
 
 simulation:
   tick_seconds: 2

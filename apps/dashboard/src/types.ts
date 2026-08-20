@@ -120,7 +120,40 @@ export interface AlertMessage {
   alert: Alert;
 }
 
-export type StreamMessage = TickMessage | SimMessage | AlertMessage;
+/** Carries the whole set, not just the options: answering the push with a
+ * GET would re-run the sweep rather than read a cache. */
+export interface RecommendationMessage extends Omit<RecommendationSet, "generated_at"> {
+  type: "recommendation";
+  ts: string;
+}
+
+export interface ActionMessage {
+  type: "action";
+  ts: string;
+  action: AppliedIntervention;
+}
+
+export interface BroadcastMessage {
+  type: "broadcast";
+  ts: string;
+  broadcast: Broadcast;
+}
+
+export interface TaskMessage {
+  type: "task";
+  ts: string;
+  event: "dispatched" | "updated";
+  task: Task;
+}
+
+export type StreamMessage =
+  | TickMessage
+  | SimMessage
+  | AlertMessage
+  | RecommendationMessage
+  | ActionMessage
+  | BroadcastMessage
+  | TaskMessage;
 
 export interface ForecastPoint {
   t_min_ahead: number;
@@ -172,4 +205,158 @@ export interface Incident {
   status: IncidentStatus;
   reported_at: string;
   updated_at: string;
+}
+
+// -- Intervention engine (PRD §7, §11.2) ------------------------------------
+
+export type ActionType =
+  | "OPEN_GATE"
+  | "CLOSE_GATE"
+  | "METER_GATE"
+  | "ONE_WAY"
+  | "OPEN_EMERGENCY_EXIT"
+  | "DIVERT"
+  | "DEPLOY_MARSHALS"
+  | "BROADCAST";
+
+export interface InterventionAction {
+  type: ActionType;
+  target: string;
+  params: Record<string, string | number>;
+  /** The real-world instruction, generated server-side so the card, the
+   * marshal's task and the ledger all quote the same words. */
+  label: string;
+  cost: number;
+}
+
+export interface ProjectedOutcome {
+  peak_pressure: number;
+  peak_pressure_zone: number;
+  peak_crs_zone: number;
+  ttc_min: number | null;
+  peak_exposed: number;
+  trajectory: ForecastPoint[];
+}
+
+/** Negative is better for pressure and exposure; positive is better for lead
+ * time — the same convention PRD §7.3's card prints. */
+export interface OutcomeDelta {
+  peak_pressure_pct: number;
+  peak_pressure_zone_pct: number;
+  ttc_gained_min: number;
+  exposed: number;
+}
+
+export interface Recommendation {
+  id: string;
+  rank: number;
+  actions: InterventionAction[];
+  score: number;
+  cost: number;
+  projected: ProjectedOutcome;
+  delta: OutcomeDelta;
+  rationale: string;
+}
+
+export interface RecommendationSet {
+  zone_id: string;
+  generated_at: string;
+  sim_t_min: number;
+  horizon_min: number;
+  baseline: ProjectedOutcome;
+  options: Recommendation[];
+  candidates_evaluated: number;
+  sweep_ms: number;
+}
+
+export interface InterventionOutcome {
+  zone_id: string;
+  actions: InterventionAction[];
+  horizon_min: number;
+  baseline: ProjectedOutcome;
+  projected: ProjectedOutcome;
+  delta: OutcomeDelta;
+  score: number;
+}
+
+export interface AppliedIntervention {
+  id: string;
+  zone_id: string;
+  actions: InterventionAction[];
+  baseline: ProjectedOutcome;
+  predicted: ProjectedOutcome;
+  delta: OutcomeDelta;
+  approved_by: string;
+  note: string;
+  approved_at: string;
+  approved_at_sim_min: number;
+  task_ids: string[];
+  broadcast_id: string | null;
+  /** The observed curve since approval, on the same clock as
+   * `predicted.trajectory` — PRD §7.4's predicted-vs-actual overlay. */
+  actual: ForecastPoint[];
+  actual_peak_crs: number;
+}
+
+export type TaskUrgency = "routine" | "urgent" | "immediate";
+export type TaskStatus = "issued" | "accepted" | "en_route" | "on_site" | "complete";
+
+export interface Task {
+  id: string;
+  /** Unset means queued for the zone rather than addressed to a person. */
+  marshal_id: string | null;
+  zone_id: string;
+  instruction: string;
+  reason: string;
+  urgency: TaskUrgency;
+  status: TaskStatus;
+  intervention_id: string | null;
+  issued_at: string;
+  updated_at: string;
+  completed_at: string | null;
+}
+
+export interface Broadcast {
+  id: string;
+  zone_ids: string[];
+  severity: "info" | "advisory" | "urgent";
+  /** Phase 5 composes one entry; PRD §8.2's eight-language generation is Phase 6. */
+  languages: Record<string, string>;
+  approved_by: string;
+  intervention_id: string | null;
+  sent_at: string;
+  recipients_est: number;
+}
+
+// -- Risk-weighted routing (PRD §4.4, §11.2) --------------------------------
+
+export interface RouteLeg {
+  from_zone: string;
+  to_zone: string;
+  via: string;
+  kind: "edge" | "gate";
+  length_m: number;
+  walk_seconds: number;
+  cost_seconds: number;
+  crs_downstream: number;
+  counterflow_ratio: number;
+  queue_delay_seconds: number;
+}
+
+export interface RoutePlan {
+  zones: string[];
+  legs: RouteLeg[];
+  total_length_m: number;
+  total_seconds: number;
+  cost_seconds: number;
+  peak_crs: number;
+}
+
+export interface SafeRoute {
+  from_zone: string;
+  to: string;
+  safest: RoutePlan;
+  shortest: RoutePlan;
+  differs: boolean;
+  reason: string;
 }

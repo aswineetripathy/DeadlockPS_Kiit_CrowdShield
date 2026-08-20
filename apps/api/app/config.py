@@ -148,6 +148,54 @@ class RoutingConfig(_Model):
     gamma_queue: float
 
 
+class InterventionWeights(_Model):
+    """PRD §7.2's ranking function. The three benefit terms are normalised
+    improvements in [0, 1] and `cost` is subtracted, so a score is directly
+    comparable across action types."""
+
+    peak_pressure: float
+    ttc: float
+    exposure: float
+    cost: float
+
+
+class ActionCosts(_Model):
+    """Operational cost per action type, 0-1 (PRD §7.1's "operational_cost").
+    Keys are the `ActionType` literals in app/schemas.py."""
+
+    OPEN_GATE: float = Field(ge=0, le=1)
+    CLOSE_GATE: float = Field(ge=0, le=1)
+    METER_GATE: float = Field(ge=0, le=1)
+    ONE_WAY: float = Field(ge=0, le=1)
+    OPEN_EMERGENCY_EXIT: float = Field(ge=0, le=1)
+    DIVERT: float = Field(ge=0, le=1)
+    DEPLOY_MARSHALS: float = Field(ge=0, le=1)
+    BROADCAST: float = Field(ge=0, le=1)
+
+    def of(self, action_type: str) -> float:
+        return float(getattr(self, action_type))
+
+
+class InterventionsConfig(_Model):
+    """Effect coefficients and ranking weights for the counterfactual engine
+    (PRD §7.1, §7.2). The effect coefficients are **estimates from crowd-
+    management practice, not measurements** — PRD §7.1 requires them to be
+    labelled as such wherever they are shown, and app/interventions.py carries
+    that label into every action it emits."""
+
+    weights: InterventionWeights
+    marshal_throughput_gain: float = Field(ge=0, le=1)
+    marshal_counterflow_drop: float = Field(ge=0, le=1)
+    marshal_squad_size: int = Field(ge=1)
+    broadcast_arrival_drop: float = Field(ge=0, le=1)
+    meter_fractions: list[float]
+    upstream_hops: int = Field(ge=0)
+    top_n: int = Field(ge=1)
+    pair_from_top: int = Field(ge=0)
+    min_score: float
+    cost: ActionCosts
+
+
 class SimulationConfig(_Model):
     tick_seconds: float = Field(gt=0)
     horizon_minutes: float = Field(gt=0)
@@ -166,6 +214,7 @@ class Config(_Model):
     vision: VisionConfig
     twin: TwinConfig
     routing: RoutingConfig
+    interventions: InterventionsConfig
     simulation: SimulationConfig
 
     @classmethod

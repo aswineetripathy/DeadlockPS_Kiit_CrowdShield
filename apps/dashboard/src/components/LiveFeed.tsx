@@ -9,9 +9,25 @@ interface Row {
   id: string;
   ts: string;
   text: string;
-  tone: "alert" | "clear" | "incident";
+  tone: "alert" | "clear" | "incident" | "action" | "broadcast";
   onClick?: () => void;
 }
+
+const TONE_CLASS: Record<Row["tone"], string> = {
+  alert: "text-[#eb5757]",
+  clear: "text-white/50",
+  incident: "text-[#f2c94c]",
+  action: "text-[#3ddc84]",
+  broadcast: "text-[#56ccf2]",
+};
+
+const FEED_TONE: Record<FeedEntry["kind"], Row["tone"]> = {
+  alert_opened: "alert",
+  alert_closed: "clear",
+  action: "action",
+  broadcast: "broadcast",
+  task: "clear",
+};
 
 /** PRD §9.1 task 4.6 — a unified stream of what's happened. Sensor-level
  * events (a specific mesh/vision reading crossing a threshold) aren't a
@@ -19,8 +35,8 @@ interface Row {
  * state, not an event log — so this merges the two feeds that genuinely are
  * discrete events: the alert lifecycle (WS, real-time) and citizen/marshal
  * incident reports (REST-polled, since they have no WS push yet — see
- * app/schemas.py's note on why). Actions and broadcasts join this once
- * Phases 5-6 exist. */
+ * app/schemas.py's note on why), and — since Phase 5 — approved
+ * interventions, dispatched marshal tasks and broadcasts. */
 export function LiveFeed({ feed, onSelectZone }: { feed: FeedEntry[]; onSelectZone: (zoneId: string) => void }) {
   const [incidents, setIncidents] = useState<Incident[]>([]);
 
@@ -45,7 +61,7 @@ export function LiveFeed({ feed, onSelectZone }: { feed: FeedEntry[]; onSelectZo
       id: f.id,
       ts: f.ts,
       text: f.text,
-      tone: (f.kind === "alert_opened" ? "alert" : "clear") as Row["tone"],
+      tone: FEED_TONE[f.kind],
       onClick: () => onSelectZone(f.zoneId),
     })),
     ...incidents.map((i) => ({
@@ -68,9 +84,7 @@ export function LiveFeed({ feed, onSelectZone }: { feed: FeedEntry[]; onSelectZo
             {i > 0 && <span className="text-white/15">·</span>}
             <button
               onClick={row.onClick}
-              className={`font-mono hover:underline ${
-                row.tone === "alert" ? "text-[#eb5757]" : row.tone === "incident" ? "text-[#f2c94c]" : "text-white/50"
-              }`}
+              className={`font-mono hover:underline ${TONE_CLASS[row.tone]}`}
             >
               {fmtClock(row.ts)} {row.text}
             </button>

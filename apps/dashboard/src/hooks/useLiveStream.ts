@@ -1,12 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import type { Alert, SimMessage, StreamMessage, ZoneState } from "../types";
+import type { Alert, RecommendationSet, SimMessage, StreamMessage, ZoneState } from "../types";
 
 export type ConnectionStatus = "connecting" | "open" | "closed";
 
 export interface FeedEntry {
   id: string;
   ts: string;
-  kind: "alert_opened" | "alert_closed";
+  kind: "alert_opened" | "alert_closed" | "action" | "broadcast" | "task";
   zoneId: string;
   text: string;
 }
@@ -23,6 +23,8 @@ const FEED_MAX_ENTRIES = 100;
 export function useLiveStream() {
   const [zones, setZones] = useState<Record<string, ZoneState>>({});
   const [alerts, setAlerts] = useState<Record<string, Alert>>({});
+  const [recommendations, setRecommendations] = useState<Record<string, RecommendationSet>>({});
+  const [actionSeq, setActionSeq] = useState(0);
   const [feed, setFeed] = useState<FeedEntry[]>([]);
   const [sim, setSim] = useState<SimMessage | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
@@ -32,6 +34,10 @@ export function useLiveStream() {
   useEffect(() => {
     let cancelled = false;
     let reconnectTimer: ReturnType<typeof setTimeout>;
+
+    function pushFeed(entry: FeedEntry) {
+      setFeed((prev) => (prev.some((e) => e.id === entry.id) ? prev : [entry, ...prev].slice(0, FEED_MAX_ENTRIES)));
+    }
 
     function connect() {
       if (cancelled) return;
@@ -44,6 +50,7 @@ export function useLiveStream() {
       // reconnect must not merge stale alerts into the fresh set.
       ws.onopen = () => {
         setAlerts({});
+        setRecommendations({});
         setStatus("open");
       };
       ws.onmessage = (ev) => {
@@ -74,8 +81,39 @@ export function useLiveStream() {
                   ? `${a.zone_id} raised to ${a.level.toUpperCase()} · CRS ${Math.round(a.crs)} (${a.basis})`
                   : `${a.zone_id} cleared`,
             };
-            setFeed((prev) => [entry, ...prev].slice(0, FEED_MAX_ENTRIES));
+            pushFeed(entry);
           }
+        } else if (msg.type === "recommendation") {
+          const { type: _t, ts, ...set } = msg;
+          setRecommendations((prev) => ({ ...prev, [msg.zone_id]: { ...set, generated_at: ts } }));
+        } else if (msg.type === "action") {
+          // The record's `actual` curve fills in over the following minutes,
+          // so the message is a signal to re-read rather than the whole
+          // truth — see CommandView's poll.
+          setActionSeq((n) => n + 1);
+          pushFeed({
+            id: `action-${msg.action.id}`,
+            ts: msg.ts,
+            kind: "action",
+            zoneId: msg.action.zone_id,
+            text: `${msg.action.approved_by} approved · ${msg.action.actions.map((a) => a.label).join(" + ")}`,
+          });
+        } else if (msg.type === "broadcast") {
+          pushFeed({
+            id: `broadcast-${msg.broadcast.id}`,
+            ts: msg.ts,
+            kind: "broadcast",
+            zoneId: msg.broadcast.zone_ids[0],
+            text: `Broadcast to ${msg.broadcast.zone_ids.join(", ")} · ~${msg.broadcast.recipients_est.toLocaleString()} devices`,
+          });
+        } else if (msg.type === "task") {
+          pushFeed({
+            id: `task-${msg.task.id}-${msg.task.status}`,
+            ts: msg.ts,
+            kind: "task",
+            zoneId: msg.task.zone_id,
+            text: `Task ${msg.event === "dispatched" ? "dispatched" : msg.task.status} · ${msg.task.zone_id} · ${msg.task.instruction}`,
+          });
         } else if (msg.type === "sim") {
           // A seek or reset can move t_min backward without a socket
           // reconnect (same connection, new timeline) — the feed log is a
@@ -83,6 +121,11 @@ export function useLiveStream() {
           // rather than mixing entries from a discarded rehearsal take.
           if (lastTMinRef.current !== null && msg.t_min < lastTMinRef.current - 1e-6) {
             setFeed([]);
+            // A rewind un-does every approved intervention (the server resets
+            // the twin with the timeline), so the options computed against the
+            // discarded one are stale too.
+            setRecommendations({});
+            setActionSeq((n) => n + 1);
           }
           lastTMinRef.current = msg.t_min;
           setSim(msg);
@@ -104,5 +147,7 @@ export function useLiveStream() {
   }, []);
 
   const activeAlerts = Object.values(alerts).sort((a, b) => b.crs - a.crs);
-  return { zones, alerts: activeAlerts, feed, sim, status };
+  // `actionSeq` is a change counter, not data: it ticks whenever the set of
+  // applied interventions may have moved, so a consumer can re-read them.
+  return { zones, alerts: activeAlerts, recommendations, actionSeq, feed, sim, status };
 }

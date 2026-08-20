@@ -53,6 +53,7 @@ from pathlib import Path
 from app.alerting import AlertEngine, AlertEvent
 from app.config import REPO_ROOT, Config
 from app.incidents import IncidentStore
+from app.interventions import InterventionEngine
 from app.ledger import Ledger
 from app.mesh import MeshAdapter
 from app.risk import RiskEngine
@@ -61,6 +62,7 @@ from app.sim.engine import CTMEngine, ZoneTick
 from app.sim.mesh_swarm import MeshSwarm
 from app.sim.propagate import TwinPropagator
 from app.store import Store
+from app.tasks import TaskStore
 from app.twin import Twin
 from app.vision.detect import BlobDetector
 from app.vision.flow import FlowEngine
@@ -117,6 +119,13 @@ class Pipeline:
         # retention policy.
         self.ledger = Ledger()
         self.incidents = IncidentStore()
+        self.tasks = TaskStore()
+        # The counterfactual engine (PRD §7) keeps its own projector, so a
+        # sweep can never leave the live forecast's scratch twin half-
+        # reconfigured, and writes straight to the ledger — an approved
+        # action that was not recorded is the one thing an inquiry cannot
+        # forgive.
+        self.interventions = InterventionEngine(twin, engine, cfg, self.tasks, self.ledger)
 
         self.mesh_swarm = MeshSwarm(cfg.mesh, id_rotation_minutes=cfg.privacy.id_rotation_minutes)
         self.mesh_adapter = MeshAdapter(cfg=cfg.mesh, k_anonymity=cfg.privacy.k_anonymity, dp_epsilon=cfg.privacy.dp_epsilon)
@@ -134,6 +143,8 @@ class Pipeline:
         self.mesh_swarm.reset()
         self.ledger.reset()
         self.incidents.reset()
+        self.tasks.reset()
+        self.interventions.reset()
         for camera in self._cameras:
             camera.source.reset()
             camera.worker.reset()
@@ -168,14 +179,28 @@ class Pipeline:
         zones = self.store.fuse_pending(ts or datetime.now(timezone.utc))
         zones = self.risk.score_tick(zones)
         # Feed the measured rates back so the next projection's trend window
-        # starts continuous with reality rather than flat.
-        self.propagator.set_measured_roc({z.zone_id: z.density_roc for z in zones})
+        # starts continuous with reality rather than flat — both projectors,
+        # the live forecast's and the counterfactual sweep's, since a
+        # counterfactual is only comparable to the forecast if it starts from
+        # the same trend.
+        roc = {z.zone_id: z.density_roc for z in zones}
+        self.propagator.set_measured_roc(roc)
+        self.interventions.set_measured_roc(roc)
         events = self.alerts.evaluate(
             zones,
             {z.zone_id: f for z in zones if (f := self.risk.forecast_for(z.zone_id)) is not None},
             sim_t_min=self.engine.state.t_min,
         )
         self.store.commit(zones)
+        # PRD §7.4's closing beat: what actually happened after an approved
+        # action, sampled on the same cadence as the curve it was predicted
+        # against so the two overlay point for point.
+        if self.risk.tick_index % self.cfg.simulation.forecast_refresh_ticks == 0:
+            self.interventions.store.record_actual(
+                {z.zone_id: (z.crs, z.pressure) for z in zones},
+                sim_t_min=self.engine.state.t_min,
+                horizon_min=self.cfg.simulation.horizon_minutes,
+            )
         return TickResult(zones=zones, alert_events=events, duration_ms=(time.perf_counter() - started) * 1000)
 
 

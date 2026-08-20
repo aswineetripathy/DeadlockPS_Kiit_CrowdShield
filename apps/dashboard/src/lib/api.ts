@@ -1,12 +1,20 @@
 import type {
   Alert,
+  AppliedIntervention,
   AuditEntry,
+  Broadcast,
   Incident,
   IncidentCategory,
   IncidentStatus,
+  InterventionAction,
+  InterventionOutcome,
   PrivacyStatus,
+  RecommendationSet,
   ReporterRole,
+  SafeRoute,
   SimMessage,
+  Task,
+  TaskStatus,
   TwinVenue,
   ZoneForecast,
   ZoneState,
@@ -55,6 +63,43 @@ export const api = {
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ status }),
     }).then((r) => json<Incident>(r)),
+
+  // Interventions (PRD §7, §11.2). The sweep is ~0.2 s of server CPU, so
+  // recommendations are fetched when an operator asks for them and pushed
+  // over the WS when an alert opens — never polled.
+  recommend: (zoneId: string) =>
+    fetch(`${BASE}/v1/interventions/recommend?zone=${zoneId}`).then((r) => json<RecommendationSet>(r)),
+  simulateIntervention: (zoneId: string, actions: InterventionAction[]) =>
+    fetch(`${BASE}/v1/interventions/simulate`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ zone_id: zoneId, actions }),
+    }).then((r) => json<InterventionOutcome>(r)),
+  applyIntervention: (body: {
+    zone_id: string;
+    recommendation_id?: string;
+    actions?: InterventionAction[];
+    approved_by: string;
+    note?: string;
+  }) =>
+    fetch(`${BASE}/v1/interventions/apply`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }).then((r) => json<AppliedIntervention>(r)),
+  getInterventions: () => fetch(`${BASE}/v1/interventions`).then((r) => json<AppliedIntervention[]>(r)),
+  getBroadcasts: () => fetch(`${BASE}/v1/broadcasts`).then((r) => json<Broadcast[]>(r)),
+
+  getTasks: () => fetch(`${BASE}/v1/tasks`).then((r) => json<Task[]>(r)),
+  setTaskStatus: (taskId: string, status: TaskStatus) =>
+    fetch(`${BASE}/v1/tasks/${taskId}`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ status }),
+    }).then((r) => json<Task>(r)),
+
+  getSafeRoute: (fromZone: string, to = "EXIT") =>
+    fetch(`${BASE}/v1/routes/safe?from=${fromZone}&to=${to}`).then((r) => json<SafeRoute>(r)),
 
   getAudit: () => fetch(`${BASE}/v1/audit`).then((r) => json<AuditEntry[]>(r)),
   verifyAudit: () => fetch(`${BASE}/v1/audit/verify`).then((r) => json<{ intact: boolean; entries: number }>(r)),

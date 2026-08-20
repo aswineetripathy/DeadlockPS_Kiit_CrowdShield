@@ -1,29 +1,123 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { LiveFeed } from "./LiveFeed";
 import { MapLayerToggle } from "./MapLayerToggle";
 import { DEFAULT_MAP_LAYERS, MapView } from "./MapView";
+import { RecommendationCards } from "./RecommendationCards";
 import { RiskBoard } from "./RiskBoard";
-import { ZoneDrillDown } from "./ZoneDrillDown";
+import { ZoneDrillDown, type CurveOverlay } from "./ZoneDrillDown";
 import type { FeedEntry } from "../hooks/useLiveStream";
-import type { TwinVenue, ZoneState } from "../types";
+import { api } from "../lib/api";
+import type { AppliedIntervention, Recommendation, RecommendationSet, TwinVenue, ZoneState } from "../types";
+
+// PRD §2.3 puts production auth and RBAC out of scope; the demo runs as one
+// seeded control-room operator. The identity still travels with every
+// approval into the audit ledger, so replacing this constant with a real
+// login is the whole of that change.
+const OPERATOR = "operator:control-room";
+
+const APPLIED_POLL_MS = 4000;
 
 interface Props {
   twin: TwinVenue;
   zones: Record<string, ZoneState>;
   feed: FeedEntry[];
+  recommendations: Record<string, RecommendationSet>;
+  actionSeq: number;
+  simTMin: number | null;
   selectedZoneId: string | null;
   onSelectZone: (zoneId: string) => void;
 }
 
 /** PRD §9.1's Command layout — "the only screen an operator needs during an
  * event": live map (with the layer toggle), the risk board ranked by CRS,
- * the selected zone's drill-down, and the live feed strip. Recommendations
- * and the copilot panel from the mockup are Phase 5/6 — not stubbed here
- * ahead of the engines that produce them, same principle as app/schemas.py's
- * note on WS message types. */
-export function CommandView({ twin, zones, feed, selectedZoneId, onSelectZone }: Props) {
+ * the ranked interventions for the selected zone, the drill-down, and the
+ * live feed strip. The copilot panel from the mockup is Phase 6 — not
+ * stubbed here ahead of the engine that produces it, same principle as
+ * app/schemas.py's note on WS message types. */
+export function CommandView({
+  twin,
+  zones,
+  feed,
+  recommendations,
+  actionSeq,
+  simTMin,
+  selectedZoneId,
+  onSelectZone,
+}: Props) {
   const [hoveredZoneId, setHoveredZoneId] = useState<string | null>(null);
   const [layers, setLayers] = useState(DEFAULT_MAP_LAYERS);
+  const [preview, setPreview] = useState<{ zoneId: string; option: Recommendation; anchorMin: number } | null>(null);
+  const [applied, setApplied] = useState<AppliedIntervention[]>([]);
+  const [sweeping, setSweeping] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [manualSets, setManualSets] = useState<Record<string, RecommendationSet>>({});
+
+  // Applied interventions are polled rather than pushed: the record's
+  // observed curve accrues over the fifteen minutes *after* approval, so the
+  // `action` message that announced it carried an empty one.
+  useEffect(() => {
+    let cancelled = false;
+    function poll() {
+      api
+        .getInterventions()
+        .then((list) => !cancelled && setApplied(list))
+        .catch(() => {});
+    }
+    poll();
+    const id = setInterval(poll, APPLIED_POLL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [actionSeq]);
+
+  // The server pushes a set when an alert opens and after every approval;
+  // anything else the operator asks for lands in `manualSets`.
+  const set = selectedZoneId ? (recommendations[selectedZoneId] ?? manualSets[selectedZoneId] ?? null) : null;
+
+  const runSweep = useCallback(async () => {
+    if (!selectedZoneId) return;
+    setSweeping(true);
+    setError(null);
+    try {
+      const result = await api.recommend(selectedZoneId);
+      setManualSets((prev) => ({ ...prev, [selectedZoneId]: result }));
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSweeping(false);
+    }
+  }, [selectedZoneId]);
+
+  async function approve(option: Recommendation) {
+    if (!selectedZoneId) return;
+    setError(null);
+    try {
+      await api.applyIntervention({
+        zone_id: selectedZoneId,
+        recommendation_id: option.id,
+        approved_by: OPERATOR,
+      });
+      setPreview(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  // Preview beats promise: while an operator is comparing an option, that is
+  // the curve they asked to see. Otherwise the chart carries what the last
+  // approved intervention promised, so the actual line can be watched
+  // against it (PRD §7.4).
+  const appliedHere = applied.filter((iv) => iv.zone_id === selectedZoneId);
+  const latest = appliedHere[appliedHere.length - 1];
+  const overlay: CurveOverlay | null =
+    preview && preview.zoneId === selectedZoneId
+      ? { kind: "preview", anchorSimMin: preview.anchorMin, points: preview.option.projected.trajectory }
+      : latest
+        ? { kind: "promised", anchorSimMin: latest.approved_at_sim_min, points: latest.predicted.trajectory }
+        : null;
+
+  const selectedZoneName = selectedZoneId ? (twin.zones.find((z) => z.id === selectedZoneId)?.name ?? selectedZoneId) : "";
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -34,11 +128,37 @@ export function CommandView({ twin, zones, feed, selectedZoneId, onSelectZone }:
             <MapLayerToggle layers={layers} onChange={setLayers} />
           </div>
           <div className="h-72 shrink-0 border-t border-white/10 bg-[#0e141b]">
-            <ZoneDrillDown twin={twin} zoneId={selectedZoneId} zones={zones} />
+            <ZoneDrillDown twin={twin} zoneId={selectedZoneId} zones={zones} overlay={overlay} simTMin={simTMin} />
           </div>
         </main>
-        <aside className="w-96 shrink-0 border-l border-white/10 bg-[#0e141b]">
-          <RiskBoard twin={twin} zones={zones} selectedZoneId={selectedZoneId} hoveredZoneId={hoveredZoneId} onSelectZone={onSelectZone} />
+        <aside className="flex w-96 shrink-0 flex-col border-l border-white/10 bg-[#0e141b]">
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <RiskBoard
+              twin={twin}
+              zones={zones}
+              selectedZoneId={selectedZoneId}
+              hoveredZoneId={hoveredZoneId}
+              onSelectZone={onSelectZone}
+            />
+          </div>
+          {error && <div className="border-t border-white/10 px-4 py-2 text-[11px] text-[#eb5757]">{error}</div>}
+          <RecommendationCards
+            set={set}
+            loading={sweeping}
+            zoneName={selectedZoneName}
+            applied={appliedHere}
+            previewId={preview?.zoneId === selectedZoneId ? preview.option.id : null}
+            onPreview={(option) =>
+              setPreview(
+                option && selectedZoneId && set
+                  ? { zoneId: selectedZoneId, option, anchorMin: set.sim_t_min }
+                  : null,
+              )
+            }
+            onApprove={approve}
+            onDismiss={() => {}}
+            onRefresh={runSweep}
+          />
         </aside>
       </div>
       <LiveFeed feed={feed} onSelectZone={onSelectZone} />

@@ -22,11 +22,20 @@ Two sensing modes:
                      mesh AND sim") is measured on; it is a separate, later
                      measurement, not a replacement for the sim-only one.
 
+Phase 5 adds a third question, and it is the one PRD §7 is judged on:
+
+    intervention    what the counterfactual engine recommends at a chosen
+                    moment, what it predicts each option will do, and — after
+                    approving one — what actually happened versus what was
+                    promised (PRD §7.2, §7.4). `--intervene Z05@21.5`.
+
 Usage:
     python scripts/replay.py                          # darshan-surge
     python scripts/replay.py --scenario busy-but-safe
     python scripts/replay.py --zone Z05 --trace        # per-minute trace
     python scripts/replay.py --multimodal --trace      # + mesh/vision fusion
+    python scripts/replay.py --intervene Z05@21.5      # sweep, approve #1, measure
+    python scripts/replay.py --intervene Z05@21.5 --option 2
 """
 
 from __future__ import annotations
@@ -48,7 +57,37 @@ TWIN_PATH = REPO_ROOT / "data" / "venue" / "mela-ground.twin.json"
 LEVEL_ORDER = ["green", "amber", "orange", "red", "critical"]
 
 
-def replay(scenario_name: str, trace_zone: str | None = None, trace: bool = False, multimodal: bool = False) -> int:
+def _report_sweep(result) -> None:
+    b = result.baseline
+    ttc = f"{b.ttc_min:.1f} min" if b.ttc_min is not None else "beyond horizon"
+    print(f"\n  COUNTERFACTUAL SWEEP · {result.zone_id} at t={result.sim_t_min:.2f}")
+    print(f"    {result.candidates_evaluated} candidates over a {result.horizon_min:.0f} min horizon in {result.sweep_ms:.0f} ms")
+    print(f"    do nothing -> peak CRS {b.peak_crs_zone:.0f}, critical in {ttc}, {b.peak_exposed:,.0f} exposed")
+    if not result.options:
+        print("    no option improves on doing nothing")
+        return
+    width = 66
+    print(f"\n    {'':<3}{'ACTION':<{width}}{'peak P':>8}{'lead':>9}{'exposed':>10}")
+    for o in result.options:
+        d = o.delta
+        for i, a in enumerate(o.actions):
+            marker = f"{o.rank}." if i == 0 else ""
+            label = a.label if len(a.label) <= width - 1 else a.label[: width - 2] + "…"
+            deltas = (
+                f"{d.peak_pressure_pct:>7.0f}%{d.ttc_gained_min:>+8.1f}m{d.exposed:>+10,.0f}" if i == 0 else ""
+            )
+            print(f"    {marker:<3}{label:<{width}}{deltas}")
+        print(f"       {o.rationale}")
+
+
+def replay(
+    scenario_name: str,
+    trace_zone: str | None = None,
+    trace: bool = False,
+    multimodal: bool = False,
+    intervene: tuple[str, float] | None = None,
+    option_rank: int = 1,
+) -> int:
     cfg = Config.load()
     if not multimodal:
         cfg = cfg.model_copy(update={"sensing": cfg.sensing.model_copy(update={"synthetic_lanes": False})})
@@ -71,11 +110,29 @@ def replay(scenario_name: str, trace_zone: str | None = None, trace: bool = Fals
             header += "  conf  sources"
         print(header)
 
+    applied = None
     for _ in range(n_ticks):
         ticks = engine.step()
         result = pipeline.process_tick(ticks) if multimodal else pipeline.process(engine.to_observations(ticks))
         durations.append(result.duration_ms)
         t_min = engine.state.t_min
+
+        if intervene is not None and applied is None and t_min >= intervene[1]:
+            sweep = pipeline.interventions.recommend(intervene[0])
+            _report_sweep(sweep)
+            chosen = next((o for o in sweep.options if o.rank == option_rank), None)
+            if chosen is None:
+                print(f"    (no option ranked {option_rank}; continuing without intervening)")
+                applied = False
+            else:
+                applied, _, broadcast = pipeline.interventions.apply(
+                    intervene[0],
+                    chosen.actions,
+                    approved_by="operator:replay",
+                    occupancy={z.zone_id: float(z.occupancy) for z in result.zones},
+                )
+                print(f"\n  APPROVED #{option_rank} at t={applied.approved_at_sim_min:.2f} by {applied.approved_by}")
+                print(f"    {len(applied.task_ids)} marshal task(s) dispatched · broadcast to ~{broadcast.recipients_est:,} devices\n")
 
         for z in result.zones:
             best = peak_crs.get(z.zone_id, (0.0, 0.0))
@@ -130,6 +187,15 @@ def replay(scenario_name: str, trace_zone: str | None = None, trace: bool = Fals
     for zid, (crs, at) in sorted(peak_crs.items(), key=lambda kv: -kv[1][0])[:5]:
         print(f"    {zid}  {crs:5.1f} at t={at:5.1f}")
 
+    if applied:
+        promised = applied.predicted.peak_crs_zone
+        do_nothing = applied.baseline.peak_crs_zone
+        print("\n  PREDICTED vs ACTUAL (PRD §7.4)")
+        print(f"    do nothing, predicted peak CRS   {do_nothing:5.1f}")
+        print(f"    with the action, predicted       {promised:5.1f}")
+        print(f"    with the action, observed        {applied.actual_peak_crs:5.1f}   ({len(applied.actual)} samples)")
+        print(f"    ledger: {pipeline.ledger.verify()[1]} entries, chain intact: {pipeline.ledger.verify()[0]}")
+
     durations.sort()
     print(
         f"\n  tick latency (fuse+risk+gate, 14 zones): "
@@ -145,5 +211,15 @@ if __name__ == "__main__":
     ap.add_argument("--zone", default="Z05")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--multimodal", action="store_true", help="run mesh + vision synthetic lanes alongside sim (PRD §5)")
+    ap.add_argument("--intervene", metavar="ZONE@T_MIN", help="sweep and approve an intervention at this moment (PRD §7)")
+    ap.add_argument("--option", type=int, default=1, help="which ranked option to approve (default 1)")
     args = ap.parse_args()
-    replay(args.scenario, args.zone, args.trace, args.multimodal)
+
+    target = None
+    if args.intervene:
+        zone, _, at = args.intervene.partition("@")
+        if not at:
+            ap.error("--intervene takes ZONE@T_MIN, e.g. Z05@21.5")
+        target = (zone, float(at))
+
+    replay(args.scenario, args.zone, args.trace, args.multimodal, target, args.option)

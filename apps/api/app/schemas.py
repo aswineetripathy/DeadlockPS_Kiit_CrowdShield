@@ -322,9 +322,10 @@ class Scenario(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# WebSocket protocol (PRD §11.4) — only the message types Phase 0/1/2 emit.
-# Recommendation/action/incident/broadcast messages are added in the phases
-# that produce them (5, 6) rather than stubbed empty here.
+# WebSocket protocol (PRD §11.4). Phase 5's recommendation/action/broadcast/
+# task messages are further down, next to the entities they carry; the
+# incident message waits for Phase 6, which is where a report becomes
+# something worth pushing (clustered and normalised) rather than a raw row.
 # ---------------------------------------------------------------------------
 
 
@@ -454,3 +455,358 @@ class IncidentPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     status: IncidentStatus
+
+
+# ---------------------------------------------------------------------------
+# Intervention engine (PRD §7, §11.2, §11.5) — the counterfactual layer.
+#
+# One deliberate departure from PRD §11.5's entity table, which gives
+# `Intervention` a singular `action_type` + `params`: PRD §7.2 requires the
+# engine to evaluate *pairs* of actions and §7.3's top recommendation is one
+# ("One-way inbound Z04->Z05 + Open Exit E3"), so an intervention has to be
+# able to hold a set. Single actions are the one-element case.
+# ---------------------------------------------------------------------------
+
+
+ActionType = Literal[
+    "OPEN_GATE",
+    "CLOSE_GATE",
+    "METER_GATE",
+    "ONE_WAY",
+    "OPEN_EMERGENCY_EXIT",
+    "DIVERT",
+    "DEPLOY_MARSHALS",
+    "BROADCAST",
+]
+
+
+class InterventionAction(BaseModel):
+    """One legal action against the twin's current configuration (PRD §7.1).
+
+    `target` is a gate id, an edge id or a zone id depending on `type` — see
+    app/interventions.py, which is the only module that interprets it.
+    `label` is the real-world instruction an operator (or a marshal) reads;
+    it is generated with the action rather than in the UI so the ledger, the
+    dashboard and a marshal's phone all quote the same words.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: ActionType
+    target: str
+    params: dict[str, Any] = Field(default_factory=dict)
+    label: str = ""
+    cost: float = Field(default=0.0, ge=0.0, le=1.0)  # operational cost, config.yaml
+
+
+class ProjectedOutcome(BaseModel):
+    """What one 15-minute projection says will happen (PRD §7.2).
+
+    `peak_pressure` and `peak_exposed` are venue-wide; `peak_pressure_zone`
+    and `peak_crs_zone` are for the zone the recommendation is about. Both
+    are reported because they answer different questions, and an action that
+    improves the second while worsening the first is exactly the failure this
+    engine must not recommend — see app/sim/propagate.py's `Projection`.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    peak_pressure: float = 0.0  # s^-2, venue-wide
+    peak_pressure_zone: float = 0.0  # s^-2, target zone
+    peak_crs_zone: float = 0.0
+    ttc_min: Optional[float] = None  # target zone's predicted Orange crossing
+    peak_exposed: float = 0.0  # people simultaneously in an Orange-or-worse zone
+    trajectory: list[ForecastPoint] = Field(default_factory=list)  # target zone's curve
+
+
+class OutcomeDelta(BaseModel):
+    """Predicted change versus doing nothing. Sign convention throughout:
+    **negative is better** for pressure and exposure, **positive is better**
+    for lead time — the same convention PRD §7.3's card prints."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    peak_pressure_pct: float = 0.0  # % change in venue-wide peak pressure
+    peak_pressure_zone_pct: float = 0.0  # % change in the target zone's peak pressure
+    ttc_gained_min: float = 0.0  # minutes of lead time bought
+    exposed: float = 0.0  # change in peak simultaneous Orange+ headcount
+
+
+class InterventionOutcome(BaseModel):
+    """POST /v1/interventions/simulate response — the counterfactual for an
+    arbitrary action set (PRD §11.2)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    actions: list[InterventionAction]
+    horizon_min: float
+    baseline: ProjectedOutcome
+    projected: ProjectedOutcome
+    delta: OutcomeDelta
+    score: float = 0.0
+
+
+class Recommendation(BaseModel):
+    """One ranked option in the right rail (PRD §7.3)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    rank: int
+    actions: list[InterventionAction]
+    score: float
+    cost: float
+    projected: ProjectedOutcome
+    delta: OutcomeDelta
+    rationale: str = ""
+
+
+class RecommendationSet(BaseModel):
+    """GET /v1/interventions/recommend response. `baseline` is carried once
+    rather than on every option — it is the same projection for all of them,
+    and it is a 90-point curve."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    generated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    sim_t_min: float = 0.0
+    horizon_min: float = 0.0
+    baseline: ProjectedOutcome = Field(default_factory=ProjectedOutcome)
+    options: list[Recommendation] = Field(default_factory=list)
+    candidates_evaluated: int = 0
+    sweep_ms: float = 0.0
+
+
+class SimulateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    actions: list[InterventionAction]
+
+
+class ApplyRequest(BaseModel):
+    """POST /v1/interventions/apply body.
+
+    Either quote a `recommendation_id` from the current set, or pass the
+    `actions` directly (what the Modify path in PRD §7.3 posts). `approved_by`
+    is mandatory and unfalsifiable by the system: **there is no autonomous
+    execution path in this codebase**, which is a design position stated in
+    PRD §7.3 and §12.1, so every applied intervention carries a named human.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    recommendation_id: Optional[str] = None
+    actions: Optional[list[InterventionAction]] = None
+    approved_by: str = Field(min_length=1)
+    note: str = ""
+
+
+class AppliedIntervention(BaseModel):
+    """The executed record (PRD §11.5 `Intervention`, §7.4 fan-out).
+
+    `actual` accumulates the target zone's observed curve after approval, on
+    the same clock as `predicted.trajectory`, so the dashboard can overlay
+    what happened on what was promised — PRD §7.4's closing beat, and the
+    input to the after-action report's prediction-accuracy figure.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    zone_id: str
+    actions: list[InterventionAction]
+    baseline: ProjectedOutcome
+    predicted: ProjectedOutcome
+    delta: OutcomeDelta
+    approved_by: str
+    note: str = ""
+    approved_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    approved_at_sim_min: float = 0.0
+    task_ids: list[str] = Field(default_factory=list)
+    broadcast_id: Optional[str] = None
+    actual: list[ForecastPoint] = Field(default_factory=list)
+    actual_peak_crs: float = 0.0
+
+
+# ---------------------------------------------------------------------------
+# Marshal tasks (PRD §11.2, §10.2) — the dispatch half of §7.4's fan-out.
+# ---------------------------------------------------------------------------
+
+TaskUrgency = Literal["routine", "urgent", "immediate"]
+TaskStatus = Literal["issued", "accepted", "en_route", "on_site", "complete"]
+
+
+class Task(BaseModel):
+    """One dispatched assignment.
+
+    `marshal_id` is optional, which is the one deviation from PRD §11.5's
+    entity table. An approved intervention's fan-out knows the zone and the
+    instruction the moment it fires, but not who will carry it out — so the
+    task exists immediately, in that zone's queue, and assignment is a
+    separate step (`POST /v1/marshals/{id}/tasks`). The alternative was
+    inventing marshal identities to address dispatches to, which would make
+    the roster look real before Phase 7 builds one.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    marshal_id: Optional[str] = None  # unset = queued for the zone, unassigned
+    zone_id: str
+    instruction: str
+    reason: str = ""
+    urgency: TaskUrgency = "urgent"
+    status: TaskStatus = "issued"
+    intervention_id: Optional[str] = None
+    issued_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    completed_at: Optional[datetime] = None
+
+
+class TaskCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    zone_id: str
+    instruction: str
+    reason: str = ""
+    urgency: TaskUrgency = "urgent"
+
+
+class TaskPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: TaskStatus
+
+
+# ---------------------------------------------------------------------------
+# Broadcast (PRD §11.5, §7.4 item 3).
+#
+# The record is real and complete here; the *content* is not yet. PRD §8.2's
+# multilingual generation is Phase 6, so `languages` currently carries the
+# single operator-language string the fan-out composed from the approved
+# action. Phase 6 replaces that one entry with eight — it does not change
+# this shape.
+# ---------------------------------------------------------------------------
+
+
+class Broadcast(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    id: str = Field(default_factory=lambda: uuid4().hex)
+    zone_ids: list[str]
+    severity: Literal["info", "advisory", "urgent"] = "advisory"
+    languages: dict[str, str] = Field(default_factory=dict)  # lang code -> message
+    approved_by: str
+    intervention_id: Optional[str] = None
+    sent_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    recipients_est: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Risk-weighted safe routing (PRD §4.4, §11.2, §10.1)
+# ---------------------------------------------------------------------------
+
+
+class RouteLeg(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    from_zone: str
+    to_zone: str  # a zone id, or "OUTSIDE" for a leg through an exit gate
+    via: str  # edge id or gate id
+    kind: Literal["edge", "gate"]
+    length_m: float
+    walk_seconds: float  # free-flow time, length / walking_speed
+    cost_seconds: float  # risk-weighted cost — what A* actually minimised
+    crs_downstream: float
+    counterflow_ratio: float = 0.0
+    queue_delay_seconds: float = 0.0
+
+
+class RoutePlan(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    zones: list[str]
+    legs: list[RouteLeg]
+    total_length_m: float = 0.0
+    total_seconds: float = 0.0  # free-flow walking time along this path
+    cost_seconds: float = 0.0  # risk-weighted cost of this path
+    peak_crs: float = 0.0  # worst zone the route passes through
+
+
+class SafeRoute(BaseModel):
+    """GET /v1/routes/safe response.
+
+    `shortest` is returned alongside `safest` on purpose: "safest route !=
+    shortest route" is only a claim until you can see the route it declined
+    and why (PRD §4.4, §10.1's "with *why*").
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    from_zone: str
+    to: str
+    safest: RoutePlan
+    shortest: RoutePlan
+    differs: bool = False
+    reason: str = ""
+
+
+# ---------------------------------------------------------------------------
+# WebSocket protocol, Phase 5 additions (PRD §11.4)
+# ---------------------------------------------------------------------------
+
+
+class RecommendationMessage(BaseModel):
+    """PRD §11.4's `{"type": "recommendation", "zone_id", "options"}`, plus the
+    sweep metadata the cards display.
+
+    Carrying the whole set rather than just the options is what stops a
+    connected dashboard from having to answer a push with a `GET
+    /v1/interventions/recommend` — which would not be a cache read, it would
+    re-run twenty-odd counterfactuals to redisplay the ones just pushed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["recommendation"] = "recommendation"
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    zone_id: str
+    options: list[Recommendation]
+    baseline: ProjectedOutcome = Field(default_factory=ProjectedOutcome)
+    sim_t_min: float = 0.0
+    horizon_min: float = 0.0
+    candidates_evaluated: int = 0
+    sweep_ms: float = 0.0
+
+    @classmethod
+    def of(cls, result: "RecommendationSet") -> "RecommendationMessage":
+        return cls(**result.model_dump(exclude={"generated_at"}))
+
+
+class ActionMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["action"] = "action"
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    action: AppliedIntervention
+
+
+class BroadcastMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["broadcast"] = "broadcast"
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    broadcast: Broadcast
+
+
+class TaskMessage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["task"] = "task"
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    event: Literal["dispatched", "updated"]
+    task: Task

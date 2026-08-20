@@ -211,3 +211,191 @@ def test_an_incidents_status_can_be_updated(client):
 
 def test_updating_an_unknown_incident_is_404(client):
     assert client.patch("/v1/incidents/nope", json={"status": "resolved"}).status_code == 404
+
+
+# -- Intervention engine, routing and tasks (PRD §7, §11.2) ------------------
+#
+# The engine's behaviour is covered by test_interventions.py and
+# test_routing.py; what these check is the HTTP surface over it — validation,
+# route ordering, the approval handshake and the WS fan-out.
+
+
+@pytest.fixture
+def alerting(client):
+    """A fresh replay to just after the corridor alert opens. Function-scoped
+    because approving an intervention reconfigures the venue, and a shared
+    fixture would leak that into every later test in the module."""
+    client.post("/v1/sim/control", json={"action": "reset"})
+    client.post("/v1/sim/control", json={"action": "seek", "t_min": 22.0})
+    return client
+
+
+def test_recommendations_are_ranked_with_deltas_and_a_curve(alerting):
+    body = alerting.get("/v1/interventions/recommend", params={"zone": "Z05"}).json()
+    assert body["zone_id"] == "Z05"
+    assert body["baseline"]["peak_crs_zone"] > 70
+    assert body["options"], "an alerting corridor should have options"
+    assert body["sweep_ms"] < 3000  # PRD §16
+
+    first = body["options"][0]
+    assert first["rank"] == 1
+    assert first["actions"] and first["actions"][0]["label"]
+    assert first["delta"]["peak_pressure_pct"] < 0
+    assert first["projected"]["trajectory"], "the preview overlay needs the projected curve"
+    assert first["rationale"]
+
+
+def test_recommend_is_not_swallowed_by_the_intervention_id_route(alerting):
+    """`/v1/interventions/recommend` and `/v1/interventions/{id}` overlap, so
+    declaration order is load-bearing."""
+    assert alerting.get("/v1/interventions/recommend", params={"zone": "Z05"}).status_code == 200
+    assert alerting.get("/v1/interventions/nope").status_code == 404
+
+
+def test_an_unknown_zone_is_404_in_the_query_and_422_in_a_body(client):
+    """Matching the convention `/v1/observations` and `/v1/incidents` already
+    set: a zone id that names the resource is a 404, a zone id that is one
+    field of a malformed body is a 422."""
+    assert client.get("/v1/interventions/recommend", params={"zone": "ZZZ"}).status_code == 404
+    assert client.get("/v1/routes/safe", params={"from": "ZZZ"}).status_code == 404
+
+    body = {"zone_id": "ZZZ", "actions": [{"type": "BROADCAST", "target": "Z05"}]}
+    assert client.post("/v1/interventions/simulate", json=body).status_code == 422
+    assert client.post("/v1/interventions/apply", json={**body, "approved_by": "op"}).status_code == 422
+
+
+def test_simulate_scores_an_arbitrary_action_set(alerting):
+    body = {
+        "zone_id": "Z05",
+        "actions": [{"type": "ONE_WAY", "target": "Z04->Z05", "params": {"direction": "rev"}}],
+    }
+    outcome = alerting.post("/v1/interventions/simulate", json=body).json()
+    assert outcome["baseline"]["peak_crs_zone"] > outcome["projected"]["peak_crs_zone"]
+    assert outcome["delta"]["peak_pressure_pct"] < 0
+
+
+@pytest.mark.parametrize(
+    "actions",
+    [
+        [],
+        [{"type": "OPEN_GATE", "target": "G99"}],
+        [{"type": "ONE_WAY", "target": "ZZZ->Z05", "params": {"direction": "rev"}}],
+        [{"type": "ONE_WAY", "target": "Z04->Z05"}],  # missing direction
+        [{"type": "METER_GATE", "target": "G3"}],  # missing rate
+        [{"type": "DEPLOY_MARSHALS", "target": "ZZZ"}],
+    ],
+)
+def test_an_action_naming_something_the_venue_does_not_have_is_422(client, actions):
+    """A typo should be a 422 at the door, not a KeyError inside the CTM."""
+    body = {"zone_id": "Z05", "actions": actions}
+    assert client.post("/v1/interventions/simulate", json=body).status_code == 422
+
+
+def test_approving_a_recommendation_reconfigures_the_venue_and_fans_out(alerting):
+    """PRD §7.3 and §7.4 over HTTP: quote the option the engine offered, and
+    one call produces the twin change, the task, the broadcast and the record."""
+    offered = alerting.get("/v1/interventions/recommend", params={"zone": "Z05"}).json()
+    option = offered["options"][0]
+
+    applied = alerting.post(
+        "/v1/interventions/apply",
+        json={"zone_id": "Z05", "recommendation_id": option["id"], "approved_by": "operator:test"},
+    ).json()
+
+    assert applied["approved_by"] == "operator:test"
+    assert [a["type"] for a in applied["actions"]] == [a["type"] for a in option["actions"]]
+    assert applied["predicted"]["peak_crs_zone"] < applied["baseline"]["peak_crs_zone"]
+    assert applied["task_ids"] and applied["broadcast_id"]
+
+    assert any(i["id"] == applied["id"] for i in alerting.get("/v1/interventions").json())
+    assert alerting.get(f"/v1/interventions/{applied['id']}").json()["id"] == applied["id"]
+    assert alerting.get("/v1/tasks").json()[0]["id"] in applied["task_ids"]
+    assert alerting.get("/v1/broadcasts").json()[0]["id"] == applied["broadcast_id"]
+
+    audit = alerting.get("/v1/audit").json()
+    assert audit[-1]["event_type"] == "intervention_applied"
+    assert alerting.get("/v1/audit/verify").json() == {"intact": True, "entries": len(audit)}
+
+
+def test_an_approval_without_a_named_human_is_rejected(alerting):
+    """The absence of an autonomous execution path is a design position, not
+    an oversight (PRD §7.3, §12.1) — the schema is where it is enforced."""
+    body = {"zone_id": "Z05", "actions": [{"type": "BROADCAST", "target": "Z05"}]}
+    assert alerting.post("/v1/interventions/apply", json=body).status_code == 422
+    assert alerting.post("/v1/interventions/apply", json={**body, "approved_by": ""}).status_code == 422
+
+
+def test_approving_an_option_the_engine_never_offered_is_rejected(alerting):
+    alerting.get("/v1/interventions/recommend", params={"zone": "Z05"})
+    body = {"zone_id": "Z05", "recommendation_id": "made-up", "approved_by": "operator:test"}
+    assert alerting.post("/v1/interventions/apply", json=body).status_code == 404
+
+
+def test_apply_needs_either_a_recommendation_or_actions(alerting):
+    body = {"zone_id": "Z05", "approved_by": "operator:test"}
+    assert alerting.post("/v1/interventions/apply", json=body).status_code == 422
+
+
+def test_an_approval_reaches_connected_dashboards(alerting):
+    """PRD §11.4's `action`, `task` and `broadcast` messages."""
+    with alerting.websocket_connect("/v1/stream") as ws:
+        for _ in range(3):  # drain the priming tick/alert/sim burst
+            ws.receive_text()
+        alerting.post(
+            "/v1/interventions/apply",
+            json={
+                "zone_id": "Z05",
+                "actions": [{"type": "OPEN_EMERGENCY_EXIT", "target": "E3"}],
+                "approved_by": "operator:test",
+            },
+        )
+        received = [json.loads(ws.receive_text()) for _ in range(4)]
+
+    assert [m["type"] for m in received] == ["action", "task", "broadcast", "recommendation"]
+    assert received[0]["action"]["approved_by"] == "operator:test"
+    assert received[1]["event"] == "dispatched"
+    assert received[2]["broadcast"]["zone_ids"][0] == "Z05"
+    assert received[3]["zone_id"] == "Z05"
+
+
+def test_a_marshal_can_be_dispatched_and_advance_the_task(client):
+    task = client.post(
+        "/v1/marshals/marshal-7/tasks",
+        json={"zone_id": "Z05", "instruction": "Hold the north barricade", "urgency": "immediate"},
+    ).json()
+    assert task["marshal_id"] == "marshal-7"
+    assert client.get("/v1/tasks", params={"marshal": "marshal-7"}).json()[0]["id"] == task["id"]
+
+    assert client.patch(f"/v1/tasks/{task['id']}", json={"status": "en_route"}).json()["status"] == "en_route"
+    assert client.patch(f"/v1/tasks/{task['id']}", json={"status": "accepted"}).status_code == 409
+    assert client.patch("/v1/tasks/nope", json={"status": "accepted"}).status_code == 404
+
+
+def test_dispatching_into_an_unknown_zone_is_422(client):
+    body = {"zone_id": "ZZZ", "instruction": "go"}
+    assert client.post("/v1/marshals/marshal-7/tasks", json=body).status_code == 422
+
+
+def test_the_safe_route_endpoint_answers_with_both_routes(client):
+    route = client.get("/v1/routes/safe", params={"from": "Z07", "to": "EXIT"}).json()
+    assert route["safest"]["zones"][0] == "Z07"
+    assert route["safest"]["zones"][-1] == "OUTSIDE"
+    assert route["shortest"]["zones"]
+    assert route["reason"]
+
+
+def test_safe_route_validates_both_endpoints(client):
+    assert client.get("/v1/routes/safe", params={"from": "ZZZ"}).status_code == 404
+    assert client.get("/v1/routes/safe", params={"from": "Z07", "to": "ZZZ"}).status_code == 404
+
+
+def test_a_venue_with_every_exit_shut_reports_no_route_rather_than_a_wrong_one(client):
+    twin = main_module.state.twin
+    original = {gid: g.state for gid, g in twin.gates.items()}
+    for gate in twin.gates.values():
+        gate.state = "closed"
+    try:
+        assert client.get("/v1/routes/safe", params={"from": "Z07", "to": "EXIT"}).status_code == 409
+    finally:
+        for gid, st in original.items():
+            twin.gates[gid].state = st

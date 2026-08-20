@@ -6,10 +6,11 @@ Season 3, Round 2. Full product spec, phase plan, and design rationale:
 
 ## Status
 
-**Phases 0–4 complete** — foundations, digital twin & crowd simulator, the
-risk engine with alerting, multi-modal sensing & fusion, and the command
-portal. Phases 5–8 (intervention engine, AI layer, Companion completion,
-deliverables) are not started — see the phase plan in the PRD for what's next.
+**Phases 0–5 complete** — foundations, digital twin & crowd simulator, the
+risk engine with alerting, multi-modal sensing & fusion, the command portal,
+and the counterfactual intervention engine. Phases 6–8 (AI layer, Companion
+completion, deliverables) are not started — see the phase plan in the PRD for
+what's next.
 
 ## What's here and working right now
 
@@ -49,11 +50,23 @@ deliverables) are not started — see the phase plan in the PRD for what's next.
   toggleable layers, a CRS-ranked risk board, a zone drill-down carrying the
   actual-vs-forecast pressure curve and the driver decomposition, alert cards,
   a unified live feed, plus Analytics, Incidents, Reports, Audit and Privacy
+- A counterfactual intervention engine that, when an alert opens, enumerates
+  every action the venue's *current* configuration permits, runs each one
+  forward through the same physics that raised the warning, and ranks them by
+  what they are predicted to do — 23 counterfactuals in 0.21 s. Approve one
+  and the twin reconfigures, marshals are dispatched, the affected zones are
+  broadcast to, the ledger records who decided what, and the observed curve is
+  drawn over the promised one
+- Risk-weighted A* routing where a leg costs exposure rather than distance, so
+  the safest way out is not the shortest one — returned with the shortest
+  route beside it and the name of the zone it declined to use
 - A mobile app skeleton (Expo/React Native) fetching the twin and polling
   live state to colour and score the same zones on a phone
 
-**What it measurably does** (reproduce with `python scripts/replay.py`,
-written up in [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md)):
+**What it measurably does** (reproduce with `python scripts/replay.py`, and
+`--intervene Z05@21.5` for the last two rows; written up in
+[`docs/RISK_MODEL.md`](docs/RISK_MODEL.md) and
+[`docs/INTERVENTIONS.md`](docs/INTERVENTIONS.md)):
 
 | | |
 |---|---|
@@ -61,8 +74,10 @@ written up in [`docs/RISK_MODEL.md`](docs/RISK_MODEL.md)):
 | Warning before crush conditions | **8.6 min** (PRD target: 8–10) |
 | False alarms over 2 h of `busy-but-safe` | **0** — at a sustained 4 p/m², where a density threshold alarms for 90 minutes |
 | Tick latency (fuse + risk + gate, 14 zones) | mean **2.3 ms** (budget: 500 ms) |
+| Counterfactual sweep (23 candidates, 15 min horizon) | **0.21 s** (budget: 3 s) |
+| Acting on the top-ranked option at t=21.5 | Z05 peaks at **CRS 3.2** instead of **80.8**, and **never reaches Orange** |
 
-256 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
+331 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
 and production-builds clean; the mobile app type-checks clean and passes all
 21 `expo-doctor` checks.
 
@@ -102,17 +117,20 @@ data/
   venue/       Generated venue graph (apps/api/scripts/gen_twin.py)
   scenarios/   Scripted CTM scenarios — the surge, and the benign control run
 docs/
-  PRD.md         The build contract — read this first
-  RISK_MODEL.md  How risk is scored, how it's calibrated, what it measures
+  PRD.md           The build contract — read this first
+  RISK_MODEL.md    How risk is scored, how it's calibrated, what it measures
+  INTERVENTIONS.md What the engine recommends, how it ranks, what it proves
 config.yaml    Every calibration constant in the system (PRD Appendix B)
 ```
 
 ## Honesty notes
 
-Four real bugs found and fixed so far, documented in `apps/api/README.md`
+Six real bugs found and fixed so far, documented in `apps/api/README.md`
 rather than swept under the rug — including one in Phase 1's emitted velocity
 variance that would have quietly collapsed the risk model into a density
-threshold, and one that let the dashboard open all-green over a red alert.
+threshold, one that let the dashboard open all-green over a red alert, and one
+that kept an alert open over a crush an approved intervention had already
+prevented.
 
 The risk model's weights are **hand-set from published crowd-safety
 literature, not learned.** With no labelled stampede dataset, a learned model
@@ -122,6 +140,16 @@ simulator's velocity-fluctuation model, and two additive fields on the
 `Observation` contract. Each deviation and its reasoning is in
 `docs/RISK_MODEL.md` §9, alongside the model's known limitations in §10.
 
+The intervention engine's effect coefficients for marshals and broadcasts
+(+12% throughput, −10% arrivals) are estimates from crowd-management practice,
+not measurements, and every surface that shows them says so. Its ranking
+horizon is 15 minutes against a 45-minute scenario, which is visible in the
+results: the top two options score within 0.003 of each other, and the one the
+engine ranks second is the better choice over the full run. That, and five
+other limitations, are in `docs/INTERVENTIONS.md` §7.
+
 The mobile app's map rendering is verified by clean type-checking and
 bundling, not by an actual on-device screenshot — there's no iOS/Android
 simulator in this environment; that needs a real-device check before Phase 8.
+The dashboard's Phase 5 panels are likewise verified by type-check, lint,
+production build and the API contract tests behind them, not by a screenshot.

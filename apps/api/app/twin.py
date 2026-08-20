@@ -55,11 +55,21 @@ class Twin:
     def sync_configuration_from(self, other: "Twin") -> None:
         """Adopt another twin's edge/gate configuration without rebuilding the
         graph — how the forecaster picks up the venue's current state (a closed
-        barricade, a metered gate) at the start of each projection."""
+        barricade, a metered gate) at the start of each projection, and how
+        the counterfactual sweep returns its scratch twin to the live
+        configuration between candidates.
+
+        This must cover *every* mutable configuration field, not just the ones
+        scenarios happen to touch: `DEPLOY_MARSHALS` raises `specific_flow`
+        (PRD §7.1's "+12% edge throughput"), so a sweep that did not restore it
+        would carry one candidate's marshals into the next candidate's
+        projection and quietly inflate everything ranked after it.
+        """
         for eid, edge in self.edges.items():
             src = other.edges[eid]
             edge.state = src.state
             edge.counterflow_ratio = src.counterflow_ratio
+            edge.specific_flow = src.specific_flow
         for gid, gate in self.gates.items():
             src_g = other.gates[gid]
             gate.state = src_g.state

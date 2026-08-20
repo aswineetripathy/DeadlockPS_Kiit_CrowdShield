@@ -8,9 +8,13 @@ Multi-modal sensing (privacy-gated phone mesh, vision edge) and fusion across
 them are implemented — see app/mesh.py, app/vision/, app/fusion.py. The
 zone forecast trajectory (app/sim/propagate.py), audit ledger (app/ledger.py)
 and incident reports (app/incidents.py) back the Command portal's drill-down,
-Audit, and Incidents views (PRD §9.1-§9.2). The intervention engine and the
-AI layer are later phases and are not implemented here — incidents are
-stored as reported, with no AI clustering yet.
+Audit, and Incidents views (PRD §9.1-§9.2).
+
+The counterfactual intervention engine (app/interventions.py), its execution
+fan-out — marshal tasks (app/tasks.py) and affected-zone broadcasts — and
+risk-weighted safe routing (app/routing.py) are served here too (PRD §7,
+§11.2). The AI layer is a later phase: incidents are stored as reported with
+no clustering, and a broadcast carries the operator's own language only.
 """
 
 from __future__ import annotations
@@ -22,23 +26,40 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
 
 from app.alerting import AlertEvent
 from app.config import Config, get_config
+from app.interventions import describe
 from app.pipeline import Pipeline
+from app.routing import NoRoute, safe_route
 from app.schemas import (
+    ActionMessage,
     Alert,
     AlertMessage,
+    AppliedIntervention,
     AuditEntry,
+    Broadcast,
+    BroadcastMessage,
     ForecastPoint,
     Incident,
     IncidentCreate,
     IncidentPatch,
+    InterventionAction,
+    InterventionOutcome,
     MeshReportBatch,
     ObservationBatch,
+    RecommendationMessage,
+    RecommendationSet,
+    SafeRoute,
     SimMessage,
+    SimulateRequest,
+    ApplyRequest,
+    Task,
+    TaskCreate,
+    TaskMessage,
+    TaskPatch,
     TickMessage,
     TwinVenue,
     ZoneForecastOut,
@@ -150,6 +171,20 @@ class SimController:
             ticks = self.engine.step()
             return self.pipeline.process_tick(ticks)
 
+    async def run_locked(self, fn, *args, **kwargs):
+        """Run something that reads (or reconfigures) live crowd state.
+
+        Two reasons for the ceremony. The lock, because a counterfactual
+        sweep seeds itself from the simulator's occupancy and a tick landing
+        mid-sweep would have half the candidates projecting from a different
+        instant than the baseline they are scored against. The thread,
+        because a sweep is ~0.2 s of straight-line CPU and the tick loop
+        shares this event loop — blocking it would stall the WebSocket
+        stream every time an alert opened.
+        """
+        async with self._lock:
+            return await asyncio.to_thread(fn, *args, **kwargs)
+
     def status_message(self) -> SimMessage:
         return SimMessage(
             state="running" if self.running else "paused" if self.engine.state.t_min > 0 else "stopped",
@@ -204,6 +239,22 @@ async def _broadcast_alerts(events: list[AlertEvent]) -> None:
             )
 
 
+async def _push_recommendations(zone_id: str) -> RecommendationSet:
+    """Sweep and push. PRD §7.1 starts the engine "when a zone escalates to
+    Orange or above", which is exactly when an alert opens — an operator
+    should never have to ask for the options, and by the time they read the
+    alert the cards are already there. Recomputed on demand as well, and
+    again after an approval, since the venue the options were enumerated
+    against has just changed."""
+    result = await state.sim.run_locked(state.pipeline.interventions.recommend, zone_id)
+    await state.manager.broadcast(RecommendationMessage.of(result))
+    logger.info(
+        "RECOMMEND %s — %d candidates in %.0f ms, %d shown",
+        zone_id, result.candidates_evaluated, result.sweep_ms, len(result.options),
+    )
+    return result
+
+
 def _audit_alert_events(events: list[AlertEvent]) -> None:
     """Ledger the open/close half of an alert's life — not "updated", which
     fires on every notable tick a live alert stays open, and an audit trail
@@ -247,6 +298,9 @@ async def _tick_loop() -> None:
                 result = await state.sim.tick_once()
                 await state.manager.broadcast(TickMessage(zones=result.zones))
                 await _broadcast_alerts(result.alert_events)
+                for ev in result.alert_events:
+                    if ev.kind == "opened":
+                        await _push_recommendations(ev.alert.zone_id)
                 await state.manager.broadcast(state.sim.status_message())
                 await asyncio.sleep(state.engine.tick_seconds / state.sim.speed)
             else:
@@ -430,6 +484,204 @@ def patch_incident(incident_id: str, patch: IncidentPatch) -> Incident:
     if incident is None:
         raise HTTPException(404, f"Unknown incident '{incident_id}'")
     return incident
+
+
+# ---------------------------------------------------------------------------
+# Intervention engine (PRD §7, §11.2)
+#
+# Route order matters: `/recommend`, `/simulate` and `/apply` are declared
+# before `/{intervention_id}` so the literal paths are not swallowed by the
+# parameterised one.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/interventions/recommend", response_model=RecommendationSet)
+async def recommend_interventions(zone: str) -> RecommendationSet:
+    """Ranked counterfactuals for a zone (PRD §7.2). Every candidate is
+    projected from *this* instant, so the answer is only true for the moment
+    it was asked — `sim_t_min` on the response says which moment that was."""
+    _require_zone(zone)
+    return await _push_recommendations(zone)
+
+
+@app.post("/v1/interventions/simulate", response_model=InterventionOutcome)
+async def simulate_intervention(req: SimulateRequest) -> InterventionOutcome:
+    """The counterfactual for an arbitrary action set — the primitive
+    `/recommend` sweeps with, exposed on its own so an operator can ask about
+    something the engine did not think to enumerate (PRD §11.2)."""
+    _require_zone(req.zone_id, 422)
+    _validate_actions(req.actions)
+    return await state.sim.run_locked(state.pipeline.interventions.simulate, req.zone_id, req.actions)
+
+
+@app.post("/v1/interventions/apply", response_model=AppliedIntervention)
+async def apply_intervention(req: ApplyRequest) -> AppliedIntervention:
+    """Execute an approved action set (PRD §7.4).
+
+    `approved_by` is required by the request schema and never defaulted: the
+    absence of an autonomous execution path is a design position, not an
+    oversight, so there is no way to reach this handler without a named
+    human attached to what happens next.
+    """
+    _require_zone(req.zone_id, 422)
+    actions = _resolve_actions(req)
+    _validate_actions(actions)
+
+    occupancy = {z.zone_id: float(z.occupancy) for z in state.pipeline.store.latest.values()}
+    intervention, tasks, broadcast = await state.sim.run_locked(
+        state.pipeline.interventions.apply,
+        req.zone_id,
+        actions,
+        req.approved_by,
+        req.note,
+        occupancy,
+    )
+    logger.info(
+        "APPLY %s by %s at t=%.2f — %s",
+        req.zone_id, req.approved_by, intervention.approved_at_sim_min,
+        " + ".join(a.label or describe(state.twin, a, state.cfg) for a in actions),
+    )
+
+    await state.manager.broadcast(ActionMessage(action=intervention))
+    for task in tasks:
+        await state.manager.broadcast(TaskMessage(event="dispatched", task=task))
+    if broadcast is not None:
+        await state.manager.broadcast(BroadcastMessage(broadcast=broadcast))
+    # The venue the previous options were enumerated against no longer exists.
+    await _push_recommendations(req.zone_id)
+    return intervention
+
+
+@app.get("/v1/interventions", response_model=list[AppliedIntervention])
+def list_interventions() -> list[AppliedIntervention]:
+    return state.pipeline.interventions.store.list()
+
+
+@app.get("/v1/interventions/{intervention_id}", response_model=AppliedIntervention)
+def get_intervention(intervention_id: str) -> AppliedIntervention:
+    """One executed intervention, including the observed curve accumulated
+    since — PRD §7.4's predicted-versus-actual overlay."""
+    intervention = state.pipeline.interventions.store.get(intervention_id)
+    if intervention is None:
+        raise HTTPException(404, f"Unknown intervention '{intervention_id}'")
+    return intervention
+
+
+@app.get("/v1/broadcasts", response_model=list[Broadcast])
+def list_broadcasts() -> list[Broadcast]:
+    return list(reversed(state.pipeline.interventions.broadcasts))
+
+
+def _require_zone(zone_id: str, status: int = 404) -> None:
+    """404 when the zone id came from the path or query — it names the
+    resource being asked for. 422 when it came from a request body, matching
+    `/v1/observations` and `/v1/incidents`, where it is one field among
+    several and the request is simply malformed."""
+    if zone_id not in state.pipeline.store.zone_ids:
+        raise HTTPException(status, f"Unknown zone '{zone_id}'")
+
+
+def _validate_actions(actions: list[InterventionAction]) -> None:
+    """Reject an action naming a gate, passage or zone this venue does not
+    have before it reaches the twin, so a typo is a 422 rather than a
+    KeyError inside the CTM."""
+    if not actions:
+        raise HTTPException(422, "At least one action is required")
+    twin = state.twin
+    for action in actions:
+        if action.type in ("OPEN_GATE", "CLOSE_GATE", "METER_GATE", "OPEN_EMERGENCY_EXIT"):
+            if action.target not in twin.gates:
+                raise HTTPException(422, f"Unknown gate '{action.target}'")
+            if action.type == "METER_GATE" and "rate_pps" not in action.params:
+                raise HTTPException(422, "METER_GATE requires params.rate_pps")
+        elif action.type in ("ONE_WAY", "DIVERT"):
+            if action.target not in twin.edges:
+                raise HTTPException(422, f"Unknown passage '{action.target}'")
+            if action.type == "ONE_WAY" and action.params.get("direction") not in ("fwd", "rev"):
+                raise HTTPException(422, "ONE_WAY requires params.direction of 'fwd' or 'rev'")
+        elif action.target not in twin.zones:
+            raise HTTPException(422, f"Unknown zone '{action.target}'")
+
+
+def _resolve_actions(req: ApplyRequest) -> list[InterventionAction]:
+    """Quoted recommendation, or actions posted directly (PRD §7.3's Modify
+    path). A recommendation id is resolved against the set that was actually
+    offered, so an operator cannot approve an option the engine never made."""
+    if req.actions:
+        return req.actions
+    if req.recommendation_id is None:
+        raise HTTPException(422, "Provide either recommendation_id or actions")
+    offered = state.pipeline.interventions.last_recommendations(req.zone_id)
+    if offered is None:
+        raise HTTPException(409, f"No recommendations have been generated for {req.zone_id}")
+    for option in offered.options:
+        if option.id == req.recommendation_id:
+            return option.actions
+    raise HTTPException(404, f"Unknown recommendation '{req.recommendation_id}' for {req.zone_id}")
+
+
+# ---------------------------------------------------------------------------
+# Marshal tasks (PRD §11.2) — the dispatch half of §7.4's fan-out.
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/tasks", response_model=list[Task])
+def list_tasks(marshal: str | None = None, zone: str | None = None) -> list[Task]:
+    return state.pipeline.tasks.list(marshal_id=marshal, zone_id=zone)
+
+
+@app.post("/v1/marshals/{marshal_id}/tasks", response_model=Task)
+async def dispatch_task(marshal_id: str, body: TaskCreate) -> Task:
+    _require_zone(body.zone_id, 422)
+    task = state.pipeline.tasks.dispatch(
+        zone_id=body.zone_id,
+        instruction=body.instruction,
+        reason=body.reason,
+        urgency=body.urgency,
+        marshal_id=marshal_id,
+    )
+    state.pipeline.ledger.append(
+        actor="operator",
+        event_type="task_dispatched",
+        payload={"task_id": task.id, "marshal_id": marshal_id, "zone_id": task.zone_id, "instruction": task.instruction},
+    )
+    await state.manager.broadcast(TaskMessage(event="dispatched", task=task))
+    return task
+
+
+@app.patch("/v1/tasks/{task_id}", response_model=Task)
+async def patch_task(task_id: str, patch: TaskPatch) -> Task:
+    """Marshal status transition. Forward-only — see app/tasks.py."""
+    try:
+        task = state.pipeline.tasks.set_status(task_id, patch.status)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if task is None:
+        raise HTTPException(404, f"Unknown task '{task_id}'")
+    await state.manager.broadcast(TaskMessage(event="updated", task=task))
+    return task
+
+
+# ---------------------------------------------------------------------------
+# Risk-weighted safe routing (PRD §4.4, §11.2)
+# ---------------------------------------------------------------------------
+
+
+@app.get("/v1/routes/safe", response_model=SafeRoute)
+def get_safe_route(
+    from_zone: str = Query(alias="from"),
+    to: str = Query(default="EXIT"),
+) -> SafeRoute:
+    """`to` is a zone id, or `EXIT` for the nearest safe way out. The response
+    carries the shortest route as well, because the claim being made is a
+    comparison (PRD §4.4)."""
+    _require_zone(from_zone)
+    if to not in ("EXIT", "OUTSIDE", "exit", "outside"):
+        _require_zone(to)
+    try:
+        return safe_route(state.twin, state.pipeline.store.latest, from_zone, to, state.cfg)
+    except NoRoute as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 # ---------------------------------------------------------------------------
