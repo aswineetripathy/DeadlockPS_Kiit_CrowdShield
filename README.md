@@ -22,9 +22,12 @@ AI_PROVIDER=anthropic   ANTHROPIC_API_KEY=...
 Without either the server starts, says so on `GET /v1/ai/status`, shows **AI
 off** in the portal header, and every other capability is unaffected —
 incident reports still cluster, by zone and category rather than by reading
-the text. No successful completion has been run against either provider here,
-because neither key exists in this environment; `docs/AI_LAYER.md` §9 sets out
-exactly what that does and does not leave verified.
+the text. The OpenRouter path **has** been run against a live key — a real
+copilot turn, real tool calls against real state, and a proposal carrying the
+literal request an Approve click sends. The Anthropic path has not, and no
+free model tested honours strict structured output reliably;
+`docs/AI_LAYER.md` §3 and §9 set out exactly what that does and does not leave
+verified.
 
 ## What's here and working right now
 
@@ -187,14 +190,21 @@ results: the top two options score within 0.003 of each other, and the one the
 engine ranks second is the better choice over the full run. That, and five
 other limitations, are in `docs/INTERVENTIONS.md` §7.
 
-**No successful model completion has been run in this environment** — there
-is no Anthropic key and no OpenRouter key here. The OpenRouter transport has
-been exercised against the live API as far as authentication (a rejected key
-returns a 503 naming the variable, not a 500); everything else is covered by
-the suite, which drives the real streaming parser, tool loop and error
-handling through a mock transport rather than faking a layer higher. What
-that leaves unverified is spelled out in `docs/AI_LAYER.md` §9 rather than
-left for someone to discover.
+**The copilot has been run live; structured output has not survived one.**
+Against a real OpenRouter key, one operator turn produced three real `200`s, a
+`get_zone_state` returning the backend's numbers to the digit, and a
+`dispatch_marshals` proposal carrying `/v1/tasks` and a body that validates
+against the endpoint's own schema — with `/v1/tasks` byte-identical either
+side of the turn. The structured-output path (broadcast generation, incident
+normalisation) failed against every free model tested, in different ways;
+§3 of `docs/AI_LAYER.md` has the measured matrix. The system degrades the way
+it was built to — a 503 with a reason, and clustering that falls back to the
+heuristic and says so — but multilingual broadcast generation needs an
+Anthropic key to demonstrate. Everything else is covered by the suite, which
+drives the real streaming parser, tool loop and error handling through a mock
+transport rather than faking a layer higher. What is still unverified is
+spelled out in `docs/AI_LAYER.md` §9 rather than left for someone to
+discover.
 
 The safety system does not depend on any of it: the risk engine, the alert
 gate and the intervention engine import nothing from `app/ai/`, no simulation

@@ -9,13 +9,13 @@ something this file should own explicitly, because a copilot that silently
 stops calling tools is a failure worth being able to read.
 
 **Model choice.** `OPENROUTER_MODEL` picks it; the default lives in
-`config.yaml`. The default is `openai/gpt-oss-20b:free` — verified against
-OpenRouter's live catalogue as free, 131k context, and supporting `tools`,
+`config.yaml`, currently `nvidia/nemotron-3-super-120b-a12b:free` — verified
+against OpenRouter's live catalogue as free, and supporting `tools`,
 `tool_choice`, `response_format` and `structured_outputs`, which are exactly
 the three capabilities this layer needs. Note that **`openai/gpt-oss-120b:free`
-does not exist**: the 120B GPT-OSS is paid-only. If free 120B-scale is wanted,
-`nvidia/nemotron-3-super-120b-a12b:free` has the same capability set and is a
-one-variable change. See docs/AI_LAYER.md §3.
+does not exist**: the 120B GPT-OSS is paid-only. `openai/gpt-oss-20b:free` is
+the smaller free fallback; it calls tools reliably but tended to describe a
+proposal rather than call the tool that makes one. See docs/AI_LAYER.md §3.
 
 **What differs from Anthropic, and why it is fine.** No prompt caching (the
 venue brief is re-sent each turn — free models cost nothing, so the caching
@@ -240,6 +240,10 @@ class OpenRouterProvider:
         mode is enforced by the upstream provider where it exists, and
         "enforcement varies by provider" is OpenRouter's own wording. A schema
         the model ignored must fail here, not three layers downstream.
+
+        In practice free models honour the *schema* and decorate the
+        *envelope* — a code fence, a stray brace. `_json_object` unwraps that
+        before validation; validation itself is unchanged.
         """
         self.require()
         body = self._body(
@@ -252,11 +256,22 @@ class OpenRouterProvider:
         )
         payload = await self._post(body)
         content = _content(payload)
+        finish = _finish(payload)
         if not content:
-            raise AIUnavailable(f"the model returned no {schema.__name__} ({_finish(payload)})")
+            raise AIUnavailable(f"the model returned no {schema.__name__} ({finish})")
         try:
-            return schema.model_validate_json(content)
+            return schema.model_validate_json(_json_object(content))
         except ValidationError as exc:
+            # A truncated reply and a wrong one need different fixes — raise
+            # the ceiling versus change the model or the prompt — and the
+            # generic message sends an operator to the wrong one. Free models
+            # reach the cap by degenerating into padding rather than by having
+            # a lot to say, so this is the likelier failure of the two.
+            if finish == "length":
+                raise AIUnavailable(
+                    f"the model hit its output cap before finishing its {schema.__name__} "
+                    f"(ai.max_tokens.{site} = {getattr(self.cfg.max_tokens, site)}) — the reply was cut off, not wrong"
+                ) from exc
             raise AIUnavailable(
                 f"the model's {schema.__name__} did not match the schema: {exc.error_count()} field(s) wrong"
             ) from exc
@@ -355,6 +370,38 @@ async def _run(spec: Optional[ToolSpec], name: str, arguments: dict[str, Any], p
 def _content(payload: dict[str, Any]) -> str:
     message = ((payload.get("choices") or [{}])[0].get("message")) or {}
     return message.get("content") or ""
+
+
+def _json_object(content: str) -> str:
+    """The JSON object inside a response that decorated it.
+
+    `strict: true` is meant to make this unnecessary, and on a paid endpoint
+    it does. Free models are the ones this provider exists for, and the two
+    verified against OpenRouter's catalogue both break it, differently:
+    `openai/gpt-oss-20b:free` fences the object in ```json, and
+    `nvidia/nemotron-3-super-120b-a12b:free` emits a stray `{` ahead of it and
+    trailing blank lines after. Both send well-formed JSON inside the
+    decoration. Losing a citizen's incident report — or an evacuation
+    broadcast — to a code fence would be the wrong trade.
+
+    Only the *extraction* is lenient. The caller still validates what comes
+    out against the Pydantic model, so a model that genuinely ignored the
+    schema still fails, and fails here rather than downstream.
+
+    Returns `content` unchanged when no object can be found, so the caller's
+    error says what actually arrived.
+    """
+    decoder = json.JSONDecoder()
+    for index, char in enumerate(content):
+        if char != "{":
+            continue
+        try:
+            value, end = decoder.raw_decode(content, index)
+        except ValueError:
+            continue  # a stray brace before the real object, e.g. Nemotron's
+        if isinstance(value, dict):
+            return content[index:end]
+    return content
 
 
 def _finish(payload: dict[str, Any]) -> str:

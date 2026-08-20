@@ -163,10 +163,15 @@ def test_openrouter_model_comes_from_the_environment_not_the_repository(cfg, mon
     monkeypatch.setenv("AI_PROVIDER", "openrouter")
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test")
     client = AIClient(cfg.ai, system="brief")
-    assert client.model == cfg.ai.openrouter.model == "openai/gpt-oss-20b:free"
+    # Whatever `config.yaml` currently defaults to. Pinning the literal string
+    # here would pin the test to today's model choice, and which model is best
+    # value on a free tier is a setting, not a contract.
+    assert client.model == cfg.ai.openrouter.model
 
-    monkeypatch.setenv("OPENROUTER_MODEL", "nvidia/nemotron-3-super-120b-a12b:free")
-    assert AIClient(cfg.ai, system="brief").model == "nvidia/nemotron-3-super-120b-a12b:free"
+    override = "vendor/some-other-model:free"
+    assert override != cfg.ai.openrouter.model, "the override must differ from the default to prove anything"
+    monkeypatch.setenv("OPENROUTER_MODEL", override)
+    assert AIClient(cfg.ai, system="brief").model == override
 
 
 def test_no_credential_is_hard_coded_in_the_committed_config():
@@ -408,6 +413,75 @@ async def test_output_that_ignores_the_schema_fails_here_not_downstream(cfg):
     p = provider(cfg, lambda r: httpx.Response(200, json={
         "choices": [{"message": {"content": '{"severity": "nonsense"}'}, "finish_reason": "stop"}]}))
     with pytest.raises(AIUnavailable, match="did not match the schema"):
+        await p.parse("write it", BroadcastDraft, site="broadcast")
+    await p.aclose()
+
+
+@pytest.mark.parametrize(
+    "wrapper,label",
+    [
+        ("```json\n{body}\n```", "a Markdown code fence (openai/gpt-oss-20b:free does this)"),
+        ("{{\n{body}\n \n \n", "a stray brace and trailing blank lines (nemotron-3-super does this)"),
+        ("Here is the draft:\n{body}\nLet me know if you want changes.", "prose either side"),
+    ],
+)
+async def test_a_decorated_envelope_does_not_lose_the_draft(cfg, wrapper, label):
+    """Free models honour the schema and decorate the envelope.
+
+    Both models this provider was verified against break `strict: true` in
+    their own way, and both send well-formed JSON inside the decoration.
+    Dropping an evacuation broadcast over a code fence is not a trade a safety
+    system should make, so extraction is lenient — see `_json_object`.
+    """
+    draft = {
+        "severity": "advisory",
+        "languages": {"en": "Move toward the Assembly Ground gate."},
+        "sms_short": {"en": "Move to Assembly Ground gate"},
+        "pa_script": {"en": "Please move toward the Assembly Ground gate"},
+        "rationale": "Names the exit and gives a direction.",
+    }
+    content = wrapper.format(body=json.dumps(draft))
+    p = provider(cfg, lambda r: httpx.Response(200, json={
+        "choices": [{"message": {"content": content}, "finish_reason": "stop"}]}))
+    result = await p.parse("write it", BroadcastDraft, site="broadcast")
+    await p.aclose()
+    assert result.languages["en"].startswith("Move toward"), label
+
+
+async def test_leniency_about_the_envelope_is_not_leniency_about_the_schema(cfg):
+    """The unwrapping must not become a way for bad content to get through:
+    a fenced object that ignores the schema still fails."""
+    p = provider(cfg, lambda r: httpx.Response(200, json={
+        "choices": [{"message": {"content": '```json\n{"severity": "nonsense"}\n```'},
+                     "finish_reason": "stop"}]}))
+    with pytest.raises(AIUnavailable, match="did not match the schema"):
+        await p.parse("write it", BroadcastDraft, site="broadcast")
+    await p.aclose()
+
+
+def test_json_object_extraction_is_exact():
+    """Unit-level, because every structured-output call now goes through it."""
+    from app.ai.openrouter_provider import _json_object
+
+    assert _json_object('{"a": 1}') == '{"a": 1}'
+    assert _json_object('```json\n{"a": 1}\n```') == '{"a": 1}'
+    assert _json_object('{\n{"a": 1}\n \n') == '{"a": 1}'
+    assert _json_object('note {"a": {"b": [1, 2]}} end') == '{"a": {"b": [1, 2]}}'
+    # Nothing object-shaped: hand the original back so the error names what came.
+    assert _json_object("no json here") == "no json here"
+    assert _json_object("[1, 2, 3]") == "[1, 2, 3]", "a bare array is not the object a schema wants"
+
+
+async def test_a_truncated_reply_says_so_rather_than_blaming_the_schema(cfg):
+    """`finish_reason: length` and a schema violation need opposite fixes —
+    raise the ceiling, or change the model. Reporting a cut-off reply as
+    "1 field wrong" sends an operator to the wrong one, and free models reach
+    the cap by degenerating into padding, so this is the likelier of the two.
+    """
+    p = provider(cfg, lambda r: httpx.Response(200, json={
+        "choices": [{"message": {"content": '{"severity": "advisory", "languages": {"en": "Move'},
+                     "finish_reason": "length"}]}))
+    with pytest.raises(AIUnavailable, match="cut off, not wrong"):
         await p.parse("write it", BroadcastDraft, site="broadcast")
     await p.aclose()
 

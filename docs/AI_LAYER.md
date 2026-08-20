@@ -42,7 +42,7 @@ repository.
 # A free model — no subscription needed
 export AI_PROVIDER=openrouter
 export OPENROUTER_API_KEY=sk-or-v1-...
-export OPENROUTER_MODEL=openai/gpt-oss-20b:free   # optional; this is the default
+export OPENROUTER_MODEL=nvidia/nemotron-3-super-120b-a12b:free  # optional; the default
 
 # Or Anthropic
 export AI_PROVIDER=anthropic
@@ -56,7 +56,7 @@ which two things it looked for.
 
 |  | Anthropic | OpenRouter |
 |---|---|---|
-| Default model | `claude-opus-5` | `openai/gpt-oss-20b:free` |
+| Default model | `claude-opus-5` | `nvidia/nemotron-3-super-120b-a12b:free` |
 | Transport | `anthropic` SDK, tool runner | `httpx`, OpenAI-compatible REST |
 | Effort | `output_config.effort`, five levels | `reasoning_effort`, clamped to three |
 | Prompt caching | `cache_control: ephemeral` on the venue brief | none (a free model has nothing to save) |
@@ -82,13 +82,42 @@ Verified against OpenRouter's live catalogue rather than assumed:
 
 - **`openai/gpt-oss-120b:free` does not exist.** The 120B GPT-OSS is
   paid-only. The only free GPT-OSS variant is the 20B.
-- **`openai/gpt-oss-20b:free`** — the default here. 131k context, and
-  `supported_parameters` includes `tools`, `tool_choice`, `response_format`
-  and `structured_outputs`: exactly the three capabilities this layer needs.
-- **`nvidia/nemotron-3-super-120b-a12b:free`** — free 120B-scale with the same
-  capability set, if that is wanted. One environment variable.
+- **`nvidia/nemotron-3-super-120b-a12b:free`** — the default here. Free
+  120B-scale, and `supported_parameters` includes `tools`, `tool_choice`,
+  `response_format` and `structured_outputs`: exactly the three capabilities
+  this layer needs. This is the model §7's live verification was run against.
+- **`openai/gpt-oss-20b:free`** — the smaller free fallback, 131k context and
+  the same declared capabilities. It was the default until live testing found
+  it unreliable at the copilot's proposal path: it would *describe* a marshal
+  deployment in prose instead of calling `dispatch_marshals`, which leaves an
+  operator with an opinion rather than a request they can approve. It is one
+  environment variable away if a smaller, faster model is wanted.
 
-Nine free models currently satisfy all three requirements. To re-check:
+Eight free models currently declare all three capabilities. **Declaring them
+and honouring them are different things**, and this was measured rather than
+assumed (2026-08-20, one live call per cell):
+
+| Free model | Copilot tool loop | Strict structured output |
+|---|---|---|
+| `nvidia/nemotron-3-super-120b-a12b:free` | **works** — real tool calls, real proposals | **fails** — emits a stray `{`, then pads with blank lines until it hits the token cap (`finish_reason: length`) |
+| `openai/gpt-oss-20b:free` | calls tools, but tends to *describe* a proposal instead of calling the tool that makes one | unreliable — honoured the small `NormalisedReport` schema (inside a ```json fence), ignored `BroadcastDraft` entirely and returned Markdown prose |
+| `dots-studio/dots-3-note-preview:free` | **fails** — upstream returns `400` on the streaming tool-call request | **works** — clean, schema-conformant JSON |
+| `z-ai/glm-5.2:free`, `google/gemma-4-26b-a4b-it:free` | not measured — free-tier rate limit | not measured |
+
+The consequence, stated plainly: **no free model tested does both jobs.** The
+default is chosen for the copilot, because that is the layer with tools and
+the one PRD §8.1 builds the approval gate around. What that costs is
+`POST /v1/broadcast/draft`, which answers 503 with a reason on a free key;
+multilingual broadcast generation needs an Anthropic key to be demonstrated.
+Incident normalisation is unaffected in kind — it falls back to the heuristic
+clusterer by design and says `normalised_by: "heuristic"` when it does.
+
+This is a model-quality ceiling, not a code path. The provider re-validates
+whatever arrives, unwraps a decorated envelope (`_json_object`), and
+distinguishes a truncated reply from a wrong one; a model that cannot produce
+the object still fails, and fails legibly.
+
+To re-check the catalogue:
 
 ```sh
 curl -s https://openrouter.ai/api/v1/models | python3 -c '
@@ -335,12 +364,42 @@ every approved intervention already carries both curves.
 
 This matters more than anything else in this document.
 
-**Verified against the live OpenRouter API:** that the request this code
-builds is well-formed enough to reach authentication, and that a rejected key
-comes back through the whole stack as a 503 naming `OPENROUTER_API_KEY` rather
-than a 500. A successful completion has not been run — there is no OpenRouter
-key in this environment either — so the tool loop and the structured-output
-path are exercised against scripted responses, not against the model.
+**Verified against the live OpenRouter API**, with a real key, against
+`nvidia/nemotron-3-super-120b-a12b:free`:
+
+- A rejected key comes back through the whole stack as a 503 naming
+  `OPENROUTER_API_KEY` rather than a 500.
+- A **successful copilot turn**, end to end. One operator message — *"Send 6
+  marshals to zone Z05. Do not execute anything. Prepare the intervention
+  proposal for my approval"* — against the darshan-surge scenario at t = 25
+  min, produced three real `200`s to
+  `https://openrouter.ai/api/v1/chat/completions` and a two-tool turn:
+  `dispatch_marshals` and `get_zone_state`.
+- **The tool loop is real.** `get_zone_state(Z05)` returned the backend's
+  numbers to the digit — CRS `40.35047866624658`, density
+  `1.8984830012667724`, counterflow `0.35`, forecast `79.19503598976345` —
+  and the model's answer quoted those, not invented ones.
+- **The proposal gate holds against a real model.** `dispatch_marshals`
+  produced a proposal carrying `endpoint: /v1/tasks` and a payload that
+  validates against `TaskCreate`, which is `extra="forbid"` — it is the
+  literal request an Approve click sends. `GET /v1/tasks` was byte-identical
+  either side of the turn, the access log shows no `POST` to `/v1/tasks`,
+  `/v1/interventions/apply` or `/v1/broadcast`, and the ledger shows
+  `copilot_proposed` by `copilot` with no `task_dispatched`.
+- **SSE order**, live: `tool_use → tool_result → proposal → tool_use →
+  tool_result → text → done`.
+
+**Also verified live, and it failed:** the structured-output path. Free
+models declare `structured_outputs` and do not reliably honour it — §3 has the
+measured matrix. What this established is that the *handling* is right:
+`POST /v1/broadcast/draft` answers 503 with a reason rather than a 500 or a
+half-built draft, `POST /v1/incidents` falls back to the heuristic clusterer
+and labels itself `normalised_by: "heuristic"`, and neither failure touches
+anything else on the screen. Two hardening fixes came out of it — envelope
+unwrapping and a truncation-specific error — both with tests.
+
+Structured output has still never *succeeded* against Anthropic, which is the
+provider it was written for.
 
 **Verified, by the test suite, with no network:** the brief's byte-stability
 and its contents; availability detection and every degradation path; the cache
@@ -368,18 +427,20 @@ deterministic safety path are unmoved by any of it.
 `app/ai/anthropic_provider.py` — the tool-runner loop, `messages.parse` with
 `output_format`, and `messages.stream` — have never executed against the
 Anthropic API, because no Anthropic credentials are configured in the
-environment this was built in. Nor has any successful OpenRouter completion. They are written against the
+environment this was built in. They are written against the
 SDK's documented surface, and the shapes were checked against the installed
 package by introspection (`tool_runner` exists on the async client and yields
 a stream per turn; `parse` takes `output_format` and `output_config` as
 separate parameters, which PRD §8.2's sketch gets wrong for Python). That is a
 real check and it is not the same as a passing request.
 
-**What that means in practice.** The first run against a live key may hit
-something this could not catch — an argument name, an event shape, a
-`stop_reason` path. It will not silently produce wrong numbers, because the
-copilot cannot state a metric it did not fetch and every fetch is rendered;
-and it cannot silently act, because nothing in the layer can act. To try it:
+**What that means in practice.** The OpenRouter path has now met a real
+model and survived it. The Anthropic path has not, and a first run there may
+still hit something introspection could not catch — an argument name, an event
+shape, a `stop_reason` path. Neither path can silently produce wrong numbers,
+because the copilot cannot state a metric it did not fetch and every fetch is
+rendered; and neither can silently act, because nothing in the layer can act.
+To run it:
 
 ```sh
 export AI_PROVIDER=openrouter
@@ -422,8 +483,10 @@ the screen is unaffected.
 6. **Voice input is English-tuned** (`en-IN`). The broadcast output is
    multilingual; asking the copilot a question in Hindi is not something this
    has been set up for.
-7. **A free model is a smaller model.** `openai/gpt-oss-20b:free` will follow
-   the tool contract and the panic-avoidance rules less reliably than
+7. **A free model is a smaller model, and measurably so.** No free model
+   tested does both of this layer's jobs — §3 has the matrix. The default is
+   chosen for the copilot, which costs live broadcast generation on a free
+   key. A free model also follows the panic-avoidance rules less reliably than
    `claude-opus-5`, and its eight-language output deserves more scepticism
    than §10.1's caveat already asks for. The architecture is unchanged either
    way — what changes is how often the answer is good. Swapping back is one
