@@ -153,16 +153,19 @@ def test_observations_still_reject_anything_that_could_identify_a_person(client)
 
 
 def test_a_new_stream_client_is_primed_with_the_current_picture(client):
-    """A dashboard that connects mid-incident must see the open alert
-    immediately, not on the next state change."""
+    """A dashboard that connects mid-incident must see the open alert — and
+    what to do about it — immediately, not on the next state change. The
+    options are already computed and cached, so priming them costs nothing
+    and saves the new client from asking for a sweep the server has run."""
     client.post("/v1/sim/control", json={"action": "reset"})
     client.post("/v1/sim/control", json={"action": "seek", "t_min": 24.0})
     with client.websocket_connect("/v1/stream") as ws:
-        messages = [json.loads(ws.receive_text()) for _ in range(3)]
+        messages = [json.loads(ws.receive_text()) for _ in range(4)]
     kinds = [m["type"] for m in messages]
-    assert kinds == ["tick", "alert", "sim"]
+    assert kinds == ["tick", "alert", "recommendation", "sim"]
     assert messages[1]["alert"]["zone_id"] == "Z05"
     assert messages[1]["event"] == "opened"
+    assert messages[2]["zone_id"] == "Z05" and messages[2]["options"]
 
 
 def test_a_seek_reproduces_the_alert_history_exactly(client):
@@ -339,8 +342,8 @@ def test_apply_needs_either_a_recommendation_or_actions(alerting):
 def test_an_approval_reaches_connected_dashboards(alerting):
     """PRD §11.4's `action`, `task` and `broadcast` messages."""
     with alerting.websocket_connect("/v1/stream") as ws:
-        for _ in range(3):  # drain the priming tick/alert/sim burst
-            ws.receive_text()
+        while json.loads(ws.receive_text())["type"] != "sim":
+            pass  # drain the priming burst, which ends with the sim status
         alerting.post(
             "/v1/interventions/apply",
             json={
@@ -399,3 +402,61 @@ def test_a_venue_with_every_exit_shut_reports_no_route_rather_than_a_wrong_one(c
     finally:
         for gid, st in original.items():
             twin.gates[gid].state = st
+
+
+# -- Audit window and the incident push (PRD §11.3, §11.4) ------------------
+
+
+def test_the_audit_ledger_can_be_read_as_a_window(client):
+    """PRD §11.3's `GET /v1/audit?from=&to=`. Wall-clock, not simulated time —
+    an inquiry asks when an operator actually acted (see app/ledger.py)."""
+    client.post("/v1/sim/control", json={"action": "reset"})
+    client.post("/v1/sim/control", json={"action": "seek", "t_min": 24.0})
+    entries = client.get("/v1/audit").json()
+    assert entries, "seeking through the crush should have chained some alerts"
+
+    cut = entries[-1]["ts"]
+    assert [e["seq"] for e in client.get("/v1/audit", params={"from": cut}).json()] == [entries[-1]["seq"]]
+    assert client.get("/v1/audit", params={"to": entries[0]["ts"]}).json()[0]["seq"] == entries[0]["seq"]
+    assert client.get("/v1/audit", params={"from": "2099-01-01T00:00:00Z"}).json() == []
+    # A naive datetime is read as UTC rather than 422'd.
+    assert client.get("/v1/audit", params={"from": "2000-01-01T00:00:00"}).json() == entries
+
+
+def test_a_filed_incident_reaches_connected_dashboards(client):
+    """PRD §11.4's `incident` message. The report is pushed so a portal does
+    not wait out a poll interval to show a citizen's report of the thing it
+    is already alerting on."""
+    with client.websocket_connect("/v1/stream") as ws:
+        while json.loads(ws.receive_text())["type"] != "sim":
+            pass  # drain the priming burst
+        created = client.post("/v1/incidents", json={"zone_id": "Z05", "category": "barricade"}).json()
+        pushed = json.loads(ws.receive_text())
+        assert pushed["type"] == "incident"
+        assert pushed["incident"]["id"] == created["id"]
+
+        client.patch(f"/v1/incidents/{created['id']}", json={"status": "acknowledged"})
+        assert json.loads(ws.receive_text())["incident"]["status"] == "acknowledged"
+
+
+def test_scrubbing_to_a_live_alert_also_offers_its_interventions(client):
+    """PRD §7.1 starts the engine "when a zone escalates to Orange or above".
+    A seek lands on exactly that state, and `/v1/sim/control` is *the* demo
+    control (§11.3) — arriving at the crush with an empty recommendations
+    panel would make the headline feature look like it only works if you sit
+    through the whole scenario."""
+    client.post("/v1/sim/control", json={"action": "reset"})
+    with client.websocket_connect("/v1/stream") as ws:
+        while json.loads(ws.receive_text())["type"] != "sim":
+            pass
+        client.post("/v1/sim/control", json={"action": "seek", "t_min": 24.0})
+        types = []
+        for _ in range(6):
+            msg = json.loads(ws.receive_text())
+            types.append(msg["type"])
+            if msg["type"] == "recommendation":
+                assert msg["zone_id"] == "Z05"
+                assert msg["options"], "an alerting corridor should arrive with options attached"
+                assert msg["candidates_evaluated"] > 0
+                break
+        assert "recommendation" in types

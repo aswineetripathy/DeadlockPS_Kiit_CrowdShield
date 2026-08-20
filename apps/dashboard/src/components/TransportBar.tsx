@@ -10,15 +10,22 @@ function fmtClock(tMin: number): string {
   return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
 }
 
-export function TransportBar({ sim }: { sim: SimMessage | null }) {
+export function TransportBar({ sim, onSeek }: { sim: SimMessage | null; onSeek?: (t: number | null) => void }) {
   const [seeking, setSeeking] = useState<number | null>(null);
+  const [pending, setPending] = useState(false);
   const running = sim?.state === "running";
   const tMin = seeking ?? sim?.t_min ?? 0;
   const durationMin = sim?.duration_min || 45;
 
   function commitSeek(e: SyntheticEvent<HTMLInputElement>) {
     const v = parseFloat(e.currentTarget.value);
-    api.simSeek(v).finally(() => setSeeking(null));
+    setPending(true);
+    onSeek?.(v);
+    api.simSeek(v).finally(() => {
+      setSeeking(null);
+      setPending(false);
+      onSeek?.(null);
+    });
   }
 
   return (
@@ -40,6 +47,7 @@ export function TransportBar({ sim }: { sim: SimMessage | null }) {
 
       <span className="w-24 shrink-0 font-mono text-sm tabular-nums text-white/80">
         {fmtClock(tMin)} <span className="text-white/40">/ {fmtClock(durationMin)}</span>
+        {pending && <span className="block text-[10px] text-[#f2c94c]">seeking…</span>}
       </span>
 
       <input
@@ -52,7 +60,8 @@ export function TransportBar({ sim }: { sim: SimMessage | null }) {
         onMouseUp={commitSeek}
         onTouchEnd={commitSeek}
         onKeyUp={commitSeek}
-        className="h-1.5 flex-1 cursor-pointer accent-[#3ddc84]"
+        disabled={pending}
+        className="h-1.5 flex-1 cursor-pointer accent-[#3ddc84] disabled:cursor-wait disabled:opacity-50"
       />
 
       <div className="flex shrink-0 items-center gap-1 rounded bg-white/5 p-0.5">

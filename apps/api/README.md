@@ -29,7 +29,7 @@ uvicorn app.main:app --reload --port 8000
 pytest tests/ -v
 ```
 
-331 tests. The twin graph (connectivity, the East-Corridor cut-vertex
+334 tests. The twin graph (connectivity, the East-Corridor cut-vertex
 invariant the scripted scenario depends on), the CTM engine (congestion
 timing, population conservation, event application, reset correctness, and the
 calibrated kinematics it emits), the risk engine (the score and its
@@ -98,6 +98,7 @@ which is how the venue's East-Corridor-as-bottleneck geometry stays exact
 - `app/risk.py` — the per-zone state vector, the Crush Risk Score and its
   factor decomposition, risk levels with hysteresis, Time-To-Critical
 - `app/alerting.py` — the three-gate alert filter and the alert lifecycle
+- `app/tasks.py` — marshal dispatch and the forward-only task lifecycle
 - `app/interventions.py` — the counterfactual engine (PRD §7): the legal
   action space enumerated from live twin state, one mutation function used by
   both the sweep and the approval, venue-wide ranking, and the execution
@@ -105,7 +106,6 @@ which is how the venue's East-Corridor-as-bottleneck geometry stays exact
 - `app/routing.py` — risk-weighted A* (PRD §4.4), with an admissible
   free-flow-time heuristic and the shortest route returned alongside for
   comparison
-- `app/tasks.py` — marshal dispatch and the forward-only task lifecycle
 - `app/ledger.py` — the append-only SHA-256 hash chain behind `/v1/audit`
 - `app/incidents.py` — citizen/marshal reports and their status workflow
 - `app/pipeline.py` — the tick path (fuse → score → gate → publish), shared by
@@ -173,6 +173,32 @@ Scenarios in `data/scenarios/`:
    after it and silently inflated the rest of the sweep. The lesson generalises:
    a "sync the configuration" helper has to cover *every* mutable field, not
    the ones today's callers happen to touch.
+
+7. **Recharts 3 draws nothing for `<Bar>` with `<Cell>` children.** The
+   Analytics capacity-utilisation chart rendered fourteen empty groups —
+   `<g class="recharts-inactive-bar"></g>` with no path inside — while the
+   data behind it was correct. It looked like an empty venue rather than a
+   broken chart, which is the worst kind of failure for an analytics view.
+   Found by opening the page, not by a test. Fixed by splitting into one
+   series per risk level with a plain `fill`, which needs no `<Cell>` at all.
+8. **A preview overlay made the forecast curve disappear.** The zone
+   drill-down merges history, the forecast and any counterfactual overlay
+   into one sorted array, so each point carries one series' value and
+   `undefined` for the rest. Recharts reads those as genuine gaps: before
+   Phase 5 nothing interleaved with the forecast (history is all negative x,
+   forecast all positive), so it drew fine — the moment an overlay shared the
+   positive half, *both* dashed lines silently collapsed into rows of
+   disconnected points. Fixed with `connectNulls`. Found by clicking Preview
+   and inspecting the emitted SVG path, which was a string of `M…Z`
+   move-and-close commands with no curve segments in it.
+9. **The map kept its pre-alert height.** `MapView` resized its canvases on
+   `window.resize` only, and an alert strip appearing is a layout change
+   without a window change — so the map pane shrank by 66 px, the map canvas
+   did not, and the particle overlay (which projects through `map.project()`)
+   went 66 px out of register with the polygons it draws inside. The one
+   moment this map has to be right is the moment an alert opens. Fixed with a
+   `ResizeObserver` on the container, which also covers the seek banner and
+   ordinary window resizes.
 
 The `test_population_is_conserved` test also had to be corrected once bug #1
 was fixed: it assumed no one ever exits the venue, which stopped being true

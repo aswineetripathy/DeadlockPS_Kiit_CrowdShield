@@ -16,6 +16,19 @@ export const LEVEL_COLOR: Record<RiskLevel, string> = {
   critical: "#c81e3a",
 };
 
+/** PRD §9.3 principle 2 — "colour is never the only channel. Every risk
+ * level carries an icon and a label." Colour-blind accessibility, and it
+ * survives a compressed demo video, where a dark amber and a dark orange
+ * are the same pixel. Shapes are ordered by how much they interrupt the eye,
+ * so the ranking reads without knowing the legend. */
+export const LEVEL_ICON: Record<RiskLevel, string> = {
+  green: "●",
+  amber: "◐",
+  orange: "◆",
+  red: "▲",
+  critical: "✕",
+};
+
 export const LEVEL_LABEL: Record<RiskLevel, string> = {
   green: "Free movement",
   amber: "Dense",

@@ -46,10 +46,11 @@ what's next.
   suppression at k=5, Laplace DP at ε=1.0, and rotating ephemeral IDs
 - An append-only, SHA-256 hash-chained audit ledger with a `verify` walk, and
   a citizen/marshal incident record with its status workflow
-- A six-view command portal (Vite/React/MapLibre): a live map with five
+- A seven-view command portal (Vite/React/MapLibre): a live map with five
   toggleable layers, a CRS-ranked risk board, a zone drill-down carrying the
   actual-vs-forecast pressure curve and the driver decomposition, alert cards,
-  a unified live feed, plus Analytics, Incidents, Reports, Audit and Privacy
+  a unified live feed, plus a Twin/What-if planning sandbox, Analytics,
+  Incidents, Reports, Audit and Privacy
 - A counterfactual intervention engine that, when an alert opens, enumerates
   every action the venue's *current* configuration permits, runs each one
   forward through the same physics that raised the warning, and ranks them by
@@ -76,8 +77,10 @@ what's next.
 | Tick latency (fuse + risk + gate, 14 zones) | mean **2.3 ms** (budget: 500 ms) |
 | Counterfactual sweep (23 candidates, 15 min horizon) | **0.21 s** (budget: 3 s) |
 | Acting on the top-ranked option at t=21.5 | Z05 peaks at **CRS 3.2** instead of **80.8**, and **never reaches Orange** |
+| Vision worker throughput | **12.9 FPS** at 640×480 on CPU (target: ≥10) |
+| Zones under ≥2-modality corroboration | **5** (target: ≥3) |
 
-331 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
+334 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
 and production-builds clean; the mobile app type-checks clean and passes all
 21 `expo-doctor` checks.
 
@@ -125,12 +128,14 @@ config.yaml    Every calibration constant in the system (PRD Appendix B)
 
 ## Honesty notes
 
-Six real bugs found and fixed so far, documented in `apps/api/README.md`
+Nine real bugs found and fixed so far, documented in `apps/api/README.md`
 rather than swept under the rug — including one in Phase 1's emitted velocity
 variance that would have quietly collapsed the risk model into a density
-threshold, one that let the dashboard open all-green over a red alert, and one
-that kept an alert open over a crush an approved intervention had already
-prevented.
+threshold, one that kept an alert open over a crush an approved intervention
+had already prevented, and three that only a browser could find: a chart that
+drew nothing, a forecast line that vanished the moment a counterfactual was
+previewed over it, and a map that stopped resizing exactly when an alert
+appeared.
 
 The risk model's weights are **hand-set from published crowd-safety
 literature, not learned.** With no labelled stampede dataset, a learned model
@@ -148,8 +153,14 @@ results: the top two options score within 0.003 of each other, and the one the
 engine ranks second is the better choice over the full run. That, and five
 other limitations, are in `docs/INTERVENTIONS.md` §7.
 
+The dashboard has been driven end to end in a real browser — seek to the
+crush, read the alert, preview a counterfactual, approve it, watch the alert
+clear and the observed curve land against the promised one — and every view
+was opened. It has **no automated frontend tests**: the three rendering bugs
+above were found by looking, and would be found by looking again. That is the
+honest state of it, and a test harness is a Phase 8 decision, not a claim to
+make now.
+
 The mobile app's map rendering is verified by clean type-checking and
 bundling, not by an actual on-device screenshot — there's no iOS/Android
 simulator in this environment; that needs a real-device check before Phase 8.
-The dashboard's Phase 5 panels are likewise verified by type-check, lint,
-production build and the API contract tests behind them, not by a screenshot.

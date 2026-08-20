@@ -322,10 +322,8 @@ class Scenario(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# WebSocket protocol (PRD §11.4). Phase 5's recommendation/action/broadcast/
-# task messages are further down, next to the entities they carry; the
-# incident message waits for Phase 6, which is where a report becomes
-# something worth pushing (clustered and normalised) rather than a raw row.
+# WebSocket protocol (PRD §11.4). The rest of the message types are further
+# down, next to the entities they carry.
 # ---------------------------------------------------------------------------
 
 
@@ -801,6 +799,25 @@ class BroadcastMessage(BaseModel):
     type: Literal["broadcast"] = "broadcast"
     ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
     broadcast: Broadcast
+
+
+class IncidentMessage(BaseModel):
+    """PRD §11.4's `{"type": "incident", "incident": {...}}`.
+
+    Carries the report so a client can react immediately, but the portal
+    still reads the *list* from `GET /v1/incidents`: a dashboard that joined
+    mid-event has to backfill anyway, and merging a pushed row into a polled
+    list is how the same report ends up on the feed twice. Phase 6's AI
+    clustering will change what an incident *is* — twelve reports collapsing
+    into one with a corroboration count — which is another reason the list
+    endpoint, not this message, is the thing to trust.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["incident"] = "incident"
+    ts: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    incident: Incident
 
 
 class TaskMessage(BaseModel):

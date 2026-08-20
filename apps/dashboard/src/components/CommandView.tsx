@@ -21,6 +21,7 @@ interface Props {
   twin: TwinVenue;
   zones: Record<string, ZoneState>;
   feed: FeedEntry[];
+  incidentSeq: number;
   recommendations: Record<string, RecommendationSet>;
   actionSeq: number;
   simTMin: number | null;
@@ -38,6 +39,7 @@ export function CommandView({
   twin,
   zones,
   feed,
+  incidentSeq,
   recommendations,
   actionSeq,
   simTMin,
@@ -161,7 +163,7 @@ export function CommandView({
           />
         </aside>
       </div>
-      <LiveFeed feed={feed} onSelectZone={onSelectZone} />
+      <LiveFeed feed={feed} incidentSeq={incidentSeq} onSelectZone={onSelectZone} />
     </div>
   );
 }

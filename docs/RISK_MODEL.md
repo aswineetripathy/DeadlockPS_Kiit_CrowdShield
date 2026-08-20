@@ -405,7 +405,24 @@ number, excluding sensing synthesis) stayed at **mean 3.3 ms** on the
 add lives entirely upstream of that measurement, in generating the
 synthetic Observations in the first place — see §11.4.
 
-### 11.4 Known limitation: a deep multi-modal seek is slow
+### 11.4 Vision throughput and corroboration coverage
+
+Two PRD §16 acceptance figures that belong with this section, measured on the
+same synthetic camera the pipeline actually runs:
+
+| Metric | Target | Measured |
+|---|---|---|
+| Vision worker throughput | ≥ 10 FPS, 640 px, CPU | **12.9 FPS** at 640x480 |
+| Zones under ≥2-modality corroboration | ≥ 3 | **5** (Z04-Z08 at t=22) |
+
+Only Z05 reports `modalities_agree = true`, and that is correct rather than a
+shortfall: agreement is defined between *mesh and vision* (`config.yaml`'s
+`fusion.modalities_agree_tolerance`), and Z05 is the only zone with a camera.
+The other four are corroborated in the weaker sense the alert gate also
+accepts — two independent lanes present — which is why the gate's second arm
+exists.
+
+### 11.5 Known limitation: a deep multi-modal seek is slow
 
 `VisionWorker.process_frame`'s dominant cost is `cv2.calcOpticalFlowFarneback`
 itself — real dense optical flow on a 640×480 frame, measured at roughly
@@ -420,6 +437,14 @@ t = 22 min (660 ticks) with the one calibrated camera live measured at
 seeking as an alternative to, and live playback (what a recorded take
 actually shows) is unaffected — but it is a real, honest cost of 11.2's
 fix, not zero, and worth knowing before scrubbing far into a take on stage.
+
+The portal now says so out loud rather than appearing to hang: a seek in
+flight puts a banner above the board — *"Replaying to 21:36 — every tick goes
+back through the full pipeline, so the board below is still showing the moment
+before the seek"* — and disables the scrubber until it lands. Before that, the
+clock jumped instantly and every other number sat at its pre-seek value for
+the better part of a minute, which reads as a broken dashboard rather than a
+working one doing something expensive.
 
 ## References
 

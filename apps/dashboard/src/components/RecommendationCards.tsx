@@ -44,8 +44,11 @@ export function RecommendationCards({
   }
 
   return (
-    <div className="flex flex-col border-t border-white/10">
-      <div className="flex items-center gap-2 border-b border-white/10 px-4 py-2">
+    // Capped at half the rail so the risk board — the panel that answers
+    // "which zone needs me first" — never collapses to a couple of rows
+    // behind a full set of options.
+    <div className="flex max-h-[50%] shrink-0 flex-col border-t border-white/10">
+      <div className="flex shrink-0 items-center gap-2 border-b border-white/10 px-4 py-2">
         <span className="text-xs font-medium uppercase tracking-wide text-white/40">Recommendations</span>
         {set && <span className="font-mono text-[10px] text-white/25">{zoneName}</span>}
         <button
@@ -58,7 +61,7 @@ export function RecommendationCards({
         </button>
       </div>
 
-      <div className="max-h-[19rem] overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto">
         {applied.map((iv) => (
           <AppliedRow key={iv.id} intervention={iv} />
         ))}
@@ -88,7 +91,7 @@ export function RecommendationCards({
       </div>
 
       {set && (
-        <div className="border-t border-white/10 px-4 py-1.5 font-mono text-[10px] text-white/25">
+        <div className="shrink-0 border-t border-white/10 px-4 py-1.5 font-mono text-[10px] text-white/25">
           {set.candidates_evaluated} counterfactuals · {set.horizon_min.toFixed(0)} min horizon ·{" "}
           {Math.round(set.sweep_ms)} ms · effect sizes are estimates
         </div>

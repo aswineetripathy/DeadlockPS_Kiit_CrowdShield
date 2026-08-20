@@ -23,6 +23,7 @@ import asyncio
 import logging
 import re
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
 
@@ -45,6 +46,7 @@ from app.schemas import (
     ForecastPoint,
     Incident,
     IncidentCreate,
+    IncidentMessage,
     IncidentPatch,
     InterventionAction,
     InterventionOutcome,
@@ -467,10 +469,12 @@ async def patch_alert(alert_id: str, patch: AlertPatch) -> Alert:
 
 
 @app.post("/v1/incidents", response_model=Incident)
-def post_incident(body: IncidentCreate) -> Incident:
+async def post_incident(body: IncidentCreate) -> Incident:
     if body.zone_id not in state.pipeline.store.zone_ids:
         raise HTTPException(422, f"Unknown zone_id '{body.zone_id}'")
-    return state.pipeline.incidents.create(body)
+    incident = state.pipeline.incidents.create(body)
+    await state.manager.broadcast(IncidentMessage(incident=incident))
+    return incident
 
 
 @app.get("/v1/incidents", response_model=list[Incident])
@@ -479,10 +483,11 @@ def get_incidents() -> list[Incident]:
 
 
 @app.patch("/v1/incidents/{incident_id}", response_model=Incident)
-def patch_incident(incident_id: str, patch: IncidentPatch) -> Incident:
+async def patch_incident(incident_id: str, patch: IncidentPatch) -> Incident:
     incident = state.pipeline.incidents.set_status(incident_id, patch.status)
     if incident is None:
         raise HTTPException(404, f"Unknown incident '{incident_id}'")
+    await state.manager.broadcast(IncidentMessage(incident=incident))
     return incident
 
 
@@ -690,8 +695,25 @@ def get_safe_route(
 
 
 @app.get("/v1/audit", response_model=list[AuditEntry])
-def get_audit() -> list[AuditEntry]:
-    return state.pipeline.ledger.entries
+def get_audit(
+    from_: datetime | None = Query(default=None, alias="from"),
+    to: datetime | None = Query(default=None),
+) -> list[AuditEntry]:
+    """PRD §11.3's `GET /v1/audit?from=&to=`. The window is inclusive and on
+    **wall-clock** time, not simulated time — an audit trail's question is
+    "when, in the real world, did an operator see and act on this" (see
+    app/ledger.py). Naive datetimes are read as UTC rather than rejected, so
+    `?from=2026-08-20T09:00:00` behaves the way whoever typed it meant."""
+    entries = state.pipeline.ledger.entries
+    if from_ is not None:
+        entries = [e for e in entries if e.ts >= _as_utc(from_)]
+    if to is not None:
+        entries = [e for e in entries if e.ts <= _as_utc(to)]
+    return entries
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
 @app.get("/v1/audit/verify")
@@ -726,9 +748,16 @@ async def sim_control(req: SimControlRequest) -> SimMessage:
         _audit_alert_events(events)  # the ledger gets the full history a live run would have produced
         await state.manager.broadcast(TickMessage(zones=list(state.pipeline.store.latest.values())))
         # Replay the seek's alert history as the current picture, not as a
-        # burst of every open/close that happened along the way.
+        # burst of every open/close that happened along the way — and offer
+        # the same interventions a live run would have offered when those
+        # alerts opened. Scrubbing to the moment of the crush is *the* demo
+        # control (PRD §11.3); landing on a red corridor with an empty
+        # recommendations panel would make the headline feature look like it
+        # only works if you sit through the whole scenario.
         for alert in state.pipeline.alerts.active:
             await state.manager.broadcast(AlertMessage(event="opened", alert=alert))
+        for zone_id in dict.fromkeys(a.zone_id for a in state.pipeline.alerts.active):
+            await _push_recommendations(zone_id)
     elif req.action == "speed":
         if req.speed is None:
             raise HTTPException(422, "speed requires speed")
@@ -758,6 +787,16 @@ async def stream(ws: WebSocket) -> None:
         await ws.send_text(TickMessage(zones=list(state.pipeline.store.latest.values())).model_dump_json())
         for alert in state.pipeline.alerts.active:
             await ws.send_text(AlertMessage(event="opened", alert=alert).model_dump_json())
+        # ...including the options already computed for those alerts. The
+        # sweep is ~0.2 s of CPU and its result is cached per zone, so
+        # replaying it costs nothing — whereas a dashboard that joined after
+        # the alert opened would otherwise show a red corridor with an empty
+        # recommendations panel, and the only way back would be to ask the
+        # server to run twenty-odd counterfactuals it has already run.
+        for zone_id in dict.fromkeys(a.zone_id for a in state.pipeline.alerts.active):
+            offered = state.pipeline.interventions.last_recommendations(zone_id)
+            if offered is not None:
+                await ws.send_text(RecommendationMessage.of(offered).model_dump_json())
         await ws.send_text(state.sim.status_message().model_dump_json())
         while True:
             await ws.receive_text()  # clients don't send anything; detects disconnect

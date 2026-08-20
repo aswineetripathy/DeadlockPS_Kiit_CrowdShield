@@ -19,7 +19,15 @@ const CATEGORY_LABEL: Record<string, string> = {
  * own row, not yet deduplicated into a corroboration count; see
  * app/incidents.py's docstring for why that's an honest subset, not a fake
  * version, of the eventual behaviour. */
-export function IncidentsView({ twin, onSelectZone }: { twin: TwinVenue; onSelectZone: (zoneId: string) => void }) {
+export function IncidentsView({
+  twin,
+  incidentSeq,
+  onSelectZone,
+}: {
+  twin: TwinVenue;
+  incidentSeq: number;
+  onSelectZone: (zoneId: string) => void;
+}) {
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [updating, setUpdating] = useState<string | null>(null);
   const names = Object.fromEntries(twin.zones.map((z) => [z.id, z.name]));
@@ -38,7 +46,9 @@ export function IncidentsView({ twin, onSelectZone }: { twin: TwinVenue; onSelec
       cancelled = true;
       clearInterval(id);
     };
-  }, []);
+    // `incidentSeq` ticks on the WS push, so a report filed from a phone
+    // appears here immediately rather than on the next poll.
+  }, [incidentSeq]);
 
   async function setStatus(id: string, status: IncidentStatus) {
     setUpdating(id);

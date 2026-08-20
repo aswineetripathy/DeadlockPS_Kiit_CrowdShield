@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { api } from "../lib/api";
-import { DRIVER_LABEL, formatTtc, LEVEL_COLOR } from "../lib/risk";
+import { DRIVER_LABEL, formatTtc, LEVEL_COLOR, LEVEL_ICON } from "../lib/risk";
 import type { Alert, TwinVenue } from "../types";
 
 interface Props {
@@ -51,7 +51,8 @@ export function AlertCards({ alerts, twin, onSelectZone }: Props) {
               className="text-left text-sm font-semibold tracking-tight hover:underline"
               style={{ color }}
             >
-              ⚠ {alert.zone_id} {names[alert.zone_id] ?? ""} — {alert.level.toUpperCase()} {Math.round(alert.crs)}
+              <span aria-hidden="true">{LEVEL_ICON[alert.level]}</span> {alert.zone_id} {names[alert.zone_id] ?? ""} —{" "}
+              {alert.level.toUpperCase()} {Math.round(alert.crs)}
             </button>
             <span className="font-mono text-xs text-white/70">
               {alert.basis === "forecast" ? "forecast · " : ""}

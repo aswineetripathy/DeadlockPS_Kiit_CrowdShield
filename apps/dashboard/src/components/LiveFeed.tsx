@@ -37,7 +37,15 @@ const FEED_TONE: Record<FeedEntry["kind"], Row["tone"]> = {
  * incident reports (REST-polled, since they have no WS push yet — see
  * app/schemas.py's note on why), and — since Phase 5 — approved
  * interventions, dispatched marshal tasks and broadcasts. */
-export function LiveFeed({ feed, onSelectZone }: { feed: FeedEntry[]; onSelectZone: (zoneId: string) => void }) {
+export function LiveFeed({
+  feed,
+  incidentSeq,
+  onSelectZone,
+}: {
+  feed: FeedEntry[];
+  incidentSeq: number;
+  onSelectZone: (zoneId: string) => void;
+}) {
   const [incidents, setIncidents] = useState<Incident[]>([]);
 
   useEffect(() => {
@@ -54,7 +62,9 @@ export function LiveFeed({ feed, onSelectZone }: { feed: FeedEntry[]; onSelectZo
       cancelled = true;
       clearInterval(id);
     };
-  }, []);
+    // `incidentSeq` ticks on the WS push, so a new report lands here at once
+    // rather than on the next poll.
+  }, [incidentSeq]);
 
   const rows: Row[] = [
     ...feed.map((f) => ({

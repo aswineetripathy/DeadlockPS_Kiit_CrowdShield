@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { CartesianGrid, Line, ComposedChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api } from "../lib/api";
-import { DRIVER_COLOR, DRIVER_LABEL, LEVEL_COLOR, LEVEL_LABEL, levelOf, SOURCE_KIND_COLOR, sourceKind } from "../lib/risk";
+import { DRIVER_COLOR, DRIVER_LABEL, LEVEL_COLOR, LEVEL_ICON, LEVEL_LABEL, levelOf, SOURCE_KIND_COLOR, sourceKind } from "../lib/risk";
 import type { ForecastPoint, TwinVenue, ZoneForecast, ZoneState } from "../types";
 
 const POLL_MS = 4000;
@@ -117,7 +117,7 @@ export function ZoneDrillDown({ twin, zoneId, zones, overlay = null, simTMin = n
           className="rounded px-2 py-0.5 font-mono text-[11px] font-semibold uppercase tracking-wide"
           style={{ background: `${LEVEL_COLOR[level]}22`, color: LEVEL_COLOR[level] }}
         >
-          {LEVEL_LABEL[level]}
+          <span aria-hidden="true">{LEVEL_ICON[level]}</span> {LEVEL_LABEL[level]}
         </span>
       </div>
 
@@ -156,7 +156,16 @@ export function ZoneDrillDown({ twin, zoneId, zones, overlay = null, simTMin = n
             />
             <ReferenceLine x={0} stroke="#ffffff2a" strokeDasharray="2 2" />
             <ReferenceLine y={55} stroke="#f2994a55" strokeDasharray="3 3" label={{ value: "alert", fontSize: 9, fill: "#f2994a" }} />
-            <Line type="monotone" dataKey="actual" stroke="#3ddc84" strokeWidth={2} dot={false} isAnimationActive={false} />
+            {/* `connectNulls` is load-bearing, not cosmetic. Each series is
+                sampled on its own x positions — history every 2 s, the
+                forecast every 10 s, an overlay on its own anchor's clock —
+                so once they are merged into one sorted array every point
+                carries exactly one series' value and `undefined` for the
+                rest. Without it Recharts reads those as genuine gaps and
+                draws each curve as a row of disconnected points: the moment
+                a preview overlay appeared, the forecast line silently
+                vanished too. */}
+            <Line type="monotone" dataKey="actual" stroke="#3ddc84" strokeWidth={2} dot={false} isAnimationActive={false} connectNulls />
             <Line
               type="monotone"
               dataKey="predicted"
@@ -165,6 +174,7 @@ export function ZoneDrillDown({ twin, zoneId, zones, overlay = null, simTMin = n
               strokeDasharray="4 3"
               dot={false}
               isAnimationActive={false}
+              connectNulls
             />
             {overlay && (
               <Line
@@ -175,6 +185,7 @@ export function ZoneDrillDown({ twin, zoneId, zones, overlay = null, simTMin = n
                 strokeDasharray="5 3"
                 dot={false}
                 isAnimationActive={false}
+                connectNulls
               />
             )}
           </ComposedChart>

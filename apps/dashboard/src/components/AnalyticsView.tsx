@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Bar, BarChart, CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { api } from "../lib/api";
-import { LEVEL_COLOR, levelOf } from "../lib/risk";
-import type { TwinVenue, ZoneState } from "../types";
+import { LEVEL_COLOR, LEVEL_LABEL, levelOf } from "../lib/risk";
+import type { RiskLevel, TwinVenue, ZoneState } from "../types";
+
+const LEVELS: RiskLevel[] = ["green", "amber", "orange", "red", "critical"];
 
 const POLL_MS = 5000;
 const GATE_COLORS = ["#56ccf2", "#bb6bd9", "#f2c94c", "#6fcf97", "#eb5757", "#f2994a"];
@@ -43,13 +45,14 @@ export function AnalyticsView({ twin, zones }: { twin: TwinVenue; zones: Record<
   }, [twin]);
 
   const utilization = twin.zones
-    .map((z) => ({
-      id: z.id,
-      name: z.name,
-      pct: z.nominal_capacity > 0 ? ((zones[z.id]?.occupancy ?? 0) / z.nominal_capacity) * 100 : 0,
-      level: levelOf(zones[z.id]),
-    }))
-    .sort((a, b) => b.pct - a.pct);
+    .map((z) => {
+      const level = levelOf(zones[z.id]);
+      const pct = z.nominal_capacity > 0 ? ((zones[z.id]?.occupancy ?? 0) / z.nominal_capacity) * 100 : 0;
+      // The percentage lands on the key named for the zone's risk level, so
+      // the bar is drawn by that level's own series (see the chart below).
+      return { id: z.id, name: z.name, pct, level, [level]: pct } as Record<string, string | number>;
+    })
+    .sort((a, b) => (b.pct as number) - (a.pct as number));
 
   // Merge each gate zone's throughput series onto a shared timestamp axis
   // for one combined chart.
@@ -64,7 +67,7 @@ export function AnalyticsView({ twin, zones }: { twin: TwinVenue; zones: Record<
   });
 
   return (
-    <div className="mx-auto max-w-5xl overflow-y-auto p-6">
+    <div className="mx-auto max-w-5xl p-6">
       <h1 className="mb-1 text-lg font-semibold text-white/90">Analytics</h1>
       <p className="mb-6 text-sm text-white/50">Zone trends over the event.</p>
 
@@ -77,13 +80,19 @@ export function AnalyticsView({ twin, zones }: { twin: TwinVenue; zones: Record<
             <YAxis type="category" dataKey="name" width={130} stroke="#ffffff40" tick={{ fontSize: 10 }} />
             <Tooltip
               contentStyle={{ background: "#0e141b", border: "1px solid #ffffff1a", fontSize: 11 }}
-              formatter={(v) => [typeof v === "number" ? `${v.toFixed(0)}%` : v, "occupied"]}
+              formatter={(v, key) => [
+                typeof v === "number" ? `${v.toFixed(0)}%` : v,
+                `occupied · ${LEVEL_LABEL[key as RiskLevel] ?? key}`,
+              ]}
             />
-            <Bar dataKey="pct" radius={[0, 3, 3, 0]}>
-              {utilization.map((u) => (
-                <Cell key={u.id} fill={LEVEL_COLOR[u.level]} />
-              ))}
-            </Bar>
+            {/* One series per risk level rather than one series with <Cell>
+                children: Recharts 3 renders Cell-coloured bars into an empty
+                group and draws nothing at all. Splitting by level gives the
+                same per-bar colour with a plain `fill`, and each datum
+                contributes to exactly one series. */}
+            {LEVELS.map((level) => (
+              <Bar key={level} dataKey={level} stackId="u" fill={LEVEL_COLOR[level]} radius={[0, 3, 3, 0]} isAnimationActive={false} />
+            ))}
           </BarChart>
         </ResponsiveContainer>
       </div>

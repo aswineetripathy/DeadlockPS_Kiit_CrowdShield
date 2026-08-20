@@ -139,6 +139,12 @@ export interface BroadcastMessage {
   broadcast: Broadcast;
 }
 
+export interface IncidentMessage {
+  type: "incident";
+  ts: string;
+  incident: Incident;
+}
+
 export interface TaskMessage {
   type: "task";
   ts: string;
@@ -153,6 +159,7 @@ export type StreamMessage =
   | RecommendationMessage
   | ActionMessage
   | BroadcastMessage
+  | IncidentMessage
   | TaskMessage;
 
 export interface ForecastPoint {

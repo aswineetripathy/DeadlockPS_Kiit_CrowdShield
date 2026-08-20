@@ -1,4 +1,4 @@
-import { formatTtc, LEVEL_COLOR, LEVEL_LABEL, levelOf, SOURCE_KIND_COLOR, sourceKind } from "../lib/risk";
+import { formatTtc, LEVEL_COLOR, LEVEL_ICON, LEVEL_LABEL, levelOf, SOURCE_KIND_COLOR, sourceKind } from "../lib/risk";
 import type { TwinVenue, ZoneState } from "../types";
 
 interface Props {
@@ -45,7 +45,7 @@ export function RiskBoard({ twin, zones, selectedZoneId, hoveredZoneId, onSelect
                     className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-wide"
                     style={{ background: `${LEVEL_COLOR[level]}22`, color: LEVEL_COLOR[level] }}
                   >
-                    {LEVEL_LABEL[level]}
+                    <span aria-hidden="true">{LEVEL_ICON[level]}</span> {LEVEL_LABEL[level]}
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-sm text-white/90">{zone.name}</div>

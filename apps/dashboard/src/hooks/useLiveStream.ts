@@ -25,6 +25,7 @@ export function useLiveStream() {
   const [alerts, setAlerts] = useState<Record<string, Alert>>({});
   const [recommendations, setRecommendations] = useState<Record<string, RecommendationSet>>({});
   const [actionSeq, setActionSeq] = useState(0);
+  const [incidentSeq, setIncidentSeq] = useState(0);
   const [feed, setFeed] = useState<FeedEntry[]>([]);
   const [sim, setSim] = useState<SimMessage | null>(null);
   const [status, setStatus] = useState<ConnectionStatus>("connecting");
@@ -106,6 +107,11 @@ export function useLiveStream() {
             zoneId: msg.broadcast.zone_ids[0],
             text: `Broadcast to ${msg.broadcast.zone_ids.join(", ")} · ~${msg.broadcast.recipients_est.toLocaleString()} devices`,
           });
+        } else if (msg.type === "incident") {
+          // A signal to re-read, not the row itself: the feed and the
+          // Incidents view both render the *list*, and merging a pushed
+          // report into a polled one is how it ends up on screen twice.
+          setIncidentSeq((n) => n + 1);
         } else if (msg.type === "task") {
           pushFeed({
             id: `task-${msg.task.id}-${msg.task.status}`,
@@ -149,5 +155,5 @@ export function useLiveStream() {
   const activeAlerts = Object.values(alerts).sort((a, b) => b.crs - a.crs);
   // `actionSeq` is a change counter, not data: it ticks whenever the set of
   // applied interventions may have moved, so a consumer can re-read them.
-  return { zones, alerts: activeAlerts, recommendations, actionSeq, feed, sim, status };
+  return { zones, alerts: activeAlerts, recommendations, actionSeq, incidentSeq, feed, sim, status };
 }

@@ -52,7 +52,7 @@ export function PrivacyView() {
   const noiseSigma = status ? (Math.sqrt(2) / status.dp_epsilon).toFixed(2) : "—";
 
   return (
-    <div className="mx-auto max-w-4xl overflow-y-auto p-6">
+    <div className="mx-auto max-w-4xl p-6">
       <h1 className="mb-1 text-lg font-semibold text-white/90">Privacy</h1>
       <p className="mb-6 text-sm text-white/50">
         Live evidence of what this system is doing, not a policy document. Every number below comes from the same

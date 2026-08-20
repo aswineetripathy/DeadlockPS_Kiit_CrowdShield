@@ -304,7 +304,37 @@ at a gate really is twenty minutes.
 
 ---
 
-## 7. Known limitations
+## 7. Where an operator meets it
+
+Two surfaces, and the difference between them is which question is being
+asked.
+
+**Command** answers *"what should I do now"*. When an alert opens the server
+sweeps and pushes the ranked options over the WebSocket, so the cards are
+already on screen by the time an operator has read the alert — and a client
+that connects, or scrubs, into a live alert is primed with the same set rather
+than shown an empty panel. Each card carries its predicted deltas, the
+sentence the projection's own arithmetic produced, and two buttons. **Preview**
+draws the counterfactual's CRS curve over the live chart, next to the
+do-nothing forecast, so the comparison PRD §7.2 makes numerically is also one
+you can see. **Approve** is two-step — one click arms it, the second executes —
+because a single click reconfigures a venue and sends people somewhere. After
+approval the same chart carries the *promised* curve for the observed one to
+be judged against, and the card shows both peaks side by side.
+
+**Twin / What-if** (PRD §9.2) answers *"what would happen if we did X"*, where
+X is the planner's idea rather than the engine's. It composes any legal action
+set against the venue as it stands and runs the same
+`POST /v1/interventions/simulate`, so a plan rehearsed before the event is
+scored by exactly the physics that will score it on the night. It is also the
+place the venue-wide ranking's reasoning becomes visible: holding the bus
+convoy at Gate 3 improves the Inner Approach's own peak CRS from 28 to 18
+while raising venue-wide peak pressure 12%, and the panel shows both numbers
+rather than the flattering one.
+
+---
+
+## 8. Known limitations
 
 1. **The ranking horizon is fifteen minutes; the scenario is forty-five.**
    This is the sharpest limitation and it is visible in §4's table. Options ①

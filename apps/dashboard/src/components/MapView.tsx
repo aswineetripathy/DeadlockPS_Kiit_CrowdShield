@@ -216,9 +216,21 @@ export function MapView({ twin, zones, onHoverZone, layers }: Props) {
       c0.height = clientHeight * devicePixelRatio;
       c0.style.width = `${clientWidth}px`;
       c0.style.height = `${clientHeight}px`;
+      // MapLibre tracks its own container, but only once the browser has
+      // told it to; asking explicitly keeps the two canvases in step within
+      // the same frame, which is what the particle overlay needs — it
+      // projects through `map.project()`, so a map that thinks it is 66 px
+      // taller than it is puts every particle 66 px out of register with the
+      // polygon it is supposed to be inside.
+      m.resize();
     }
     resize();
-    window.addEventListener("resize", resize);
+    // The pane resizes without the *window* resizing: an alert strip
+    // appearing is a layout change, and an alert appearing is the one moment
+    // this map has to be right. Watching the container catches that, the
+    // seek banner, and an ordinary window resize with one observer.
+    const observer = new ResizeObserver(resize);
+    observer.observe(containerRef.current!);
 
     function draw(now: number) {
       const dt = Math.min(0.25, (now - last) / 1000);
@@ -263,7 +275,7 @@ export function MapView({ twin, zones, onHoverZone, layers }: Props) {
 
     return () => {
       cancelAnimationFrame(raf);
-      window.removeEventListener("resize", resize);
+      observer.disconnect();
     };
   }, [twin]);
 
