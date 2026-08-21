@@ -1,0 +1,86 @@
+%%{init:{"theme":"base","themeVariables":{"background":"#0b0f14","primaryColor":"#101826","primaryTextColor":"#e3ebf7","primaryBorderColor":"#5b8def","lineColor":"#8fa0b5","fontSize":"14px","clusterBkg":"#0d1219","clusterBorder":"#2b3849","edgeLabelBackground":"#141c26","tertiaryColor":"#0d1219","tertiaryTextColor":"#9fb0c4"},"flowchart":{"curve":"basis","nodeSpacing":45,"rankSpacing":55}}}%%
+flowchart TB
+    classDef lane   fill:#0e2a20,stroke:#3ddc84,color:#dff5e9
+    classDef gate   fill:#2a1114,stroke:#eb5757,color:#f9e5e7
+    classDef core   fill:#101826,stroke:#5b8def,color:#e3ebf7
+    classDef twin   fill:#1d1630,stroke:#a78bfa,color:#ece5fb
+    classDef led    fill:#1a2430,stroke:#7f8ea3,color:#dfe7f0
+    classDef surf   fill:#2a1f0e,stroke:#f2994a,color:#f8ecdd
+    classDef ext    fill:#26102a,stroke:#c96bd8,color:#f4e3f7
+    classDef door   fill:#0f3038,stroke:#3ddc97,stroke-width:3px,color:#dff7f1
+
+    subgraph LANES["SENSING LANES · three sources, one schema"]
+        direction LR
+        A["<b>A · Phone Mesh</b><br/>apps/mobile<br/>GPS → on-device point-in-polygon<br/>accelerometer → motion class<br/><i>raw GPS never transmitted</i>"]
+        B["<b>B · Vision Edge</b><br/>app/vision/ · separate process<br/>YOLO11n → count<br/>Farnebäck → v̄, σ²ᵥ, ∇·v<br/><i>frames never leave the edge</i>"]
+        C["<b>C · Synthetic</b><br/>app/sim/<br/>Cell Transmission Model<br/>42,000 agents"]
+    end
+
+    MESHDOOR["POST /v1/mesh/reports<br/><i>raw phone reports · app/mesh.py aggregates</i>"]
+    DOOR{{"<b>POST /v1/observations</b><br/>one Observation schema<br/><i>nothing downstream knows which lane sent it</i>"}}
+
+    A --> MESHDOOR --> DOOR
+    B --> DOOR
+    C --> DOOR
+
+    subgraph CORE["CROWDSHIELD CORE · FastAPI, 2 s tick"]
+        direction TB
+        PRIV["<b>PRIVACY GATE</b> · privacy.py<br/>k-anon k=5 · Laplace DP ε=1.0<br/>id rotation · coordinate rejection"]
+        FUSE["<b>FUSION</b> · fusion.py<br/>per-zone weighted merge<br/>staleness decay · confidence · agreement"]
+        RISK["<b>RISK ENGINE</b> · risk.py<br/>ρ, ρ̇, v̄, σ²ᵥ, ∇·v, κ, J, Q<br/>pressure P = ρ·σ²ᵥ<br/>CRS + factor decomposition · TTC"]
+        GATE["<b>ALERT GATE</b> · alerting.py<br/>3-tick persistence<br/>≥2-modality corroboration · hysteresis"]
+        TWIN["<b>DIGITAL TWIN</b> · twin.py + sim/<br/>NetworkX graph · 14 zones, 15 edges, 10 gates<br/>live state · CTM forward-sim"]
+        IV["<b>INTERVENTION ENGINE</b><br/>interventions.py<br/>enumerate legal actions<br/>counterfactual CTM × N, 15 min<br/>rank by Δpressure, ΔTTC, Δexposed"]
+        ROUTE["<b>ROUTING</b> · routing.py<br/>risk-weighted A* vs. shortest<br/>+ the reason they differ"]
+        AIL["<b>AI LAYER</b> · ai/<br/>copilot · broadcast ×8 languages<br/>incident + after-action reports"]
+        LED[("<b>AUDIT LEDGER</b> · ledger.py<br/>append-only SHA-256 hash chain")]
+
+        PRIV --> FUSE --> RISK --> GATE --> TWIN
+        TWIN --> IV
+        TWIN --> ROUTE
+        TWIN --> AIL
+        IV -. "proposals only,<br/>never effects" .-> AIL
+        IV --> LED
+        AIL --> LED
+        GATE --> LED
+    end
+
+    DOOR --> PRIV
+
+    subgraph EXT["THIRD-PARTY APIs · none in the safety path"]
+        direction LR
+        ANTH["<b>Anthropic Messages API</b><br/>claude-opus-5<br/>tool_runner · parse · stream"]
+        OR["<b>OpenRouter</b><br/>OpenAI-compatible<br/>free-model fallback"]
+    end
+    AIL -. "HTTPS · one, chosen by AI_PROVIDER" .-> ANTH
+    AIL -. " " .-> OR
+
+    subgraph SURF["SURFACES"]
+        direction LR
+        CMD["<b>CROWDSHIELD COMMAND</b> · apps/dashboard<br/>Vite · React · Tailwind · MapLibre<br/>live map · risk board · drill-down<br/>counterfactual preview · voice copilot<br/>analytics · incidents · reports · audit · privacy"]
+        COMP["<b>CROWDSHIELD COMPANION</b> · apps/mobile<br/>Expo · React Native · expo-router<br/>visitor: zone, venue plan, safe route, alerts, report<br/>marshal: tasks, zone brief, roster<br/><i>offline: SQLite twin cache + report queue</i>"]
+    end
+
+    LED --> CMD
+    ROUTE --> COMP
+    GATE --> COMP
+    TWIN --> CMD
+
+    WEBSPEECH["Web Speech API<br/><i>browser-native, no key</i>"]
+    EXPONOTIF["expo-notifications<br/><i>local, on-device, no push server</i>"]
+    WEBSPEECH -.-> CMD
+    EXPONOTIF -.-> COMP
+
+    class A,B,C lane
+    class PRIV,GATE gate
+    class FUSE,RISK,IV,ROUTE,AIL core
+    class TWIN twin
+    class LED led
+    class CMD,COMP surf
+    class ANTH,OR,WEBSPEECH,EXPONOTIF ext
+    class DOOR,MESHDOOR door
+
+    style LANES fill:#0d1219,stroke:#2b3849,color:#9fb0c4
+    style CORE  fill:#0d1219,stroke:#2b3849,color:#9fb0c4
+    style EXT   fill:#0d1219,stroke:#2b3849,color:#9fb0c4
+    style SURF  fill:#0d1219,stroke:#2b3849,color:#9fb0c4
