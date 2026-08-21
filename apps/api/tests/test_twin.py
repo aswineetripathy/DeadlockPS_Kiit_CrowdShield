@@ -47,3 +47,21 @@ def test_zone_centroid_round_trips_local_projection(twin):
     x, y = twin.zone_centroid_m("Z05")
     assert abs(x) < 1.0  # Z05 is centred on the origin's x by construction
     assert 149 < y < 151  # spans y=90..210 in gen_twin.py, centroid at 150
+
+
+def test_every_zone_polygon_is_a_closed_axis_aligned_rectangle(twin):
+    """The Companion draws the venue as a plan — one positioned view per zone,
+    no map library, no tiles — which is what makes PRD §10.3's airplane-mode
+    map true by construction (`apps/mobile/components/venue-map.tsx`). That
+    renderer draws each zone as its bounding box, which is *exact* only while
+    every zone is a rectangle. `gen_twin.py` authors them that way; this is the
+    assertion that keeps it true, because the failure mode otherwise is a phone
+    silently drawing a shape the venue does not have.
+    """
+    for zone in twin.zones.values():
+        ring = zone.polygon
+        assert ring[0] == ring[-1], f"{zone.id}: polygon ring is not closed"
+        corners = ring[:-1]
+        assert len(corners) == 4, f"{zone.id}: {len(corners)} corners, not 4"
+        assert len({lon for lon, _ in corners}) == 2, f"{zone.id}: not axis-aligned in lon"
+        assert len({lat for _, lat in corners}) == 2, f"{zone.id}: not axis-aligned in lat"

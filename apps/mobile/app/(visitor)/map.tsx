@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 
-import { VenueMap, mapsAvailable } from "../../components/venue-map";
+import { VenueMap } from "../../components/venue-map";
 import { useApp, useStaleness } from "../../lib/app-state";
 import { LEVEL_COLOR } from "../../lib/risk";
 import { C } from "../../lib/ui";
@@ -53,24 +53,6 @@ export default function MapScreen() {
         onZonePress={setSelectedId}
       />
 
-      {/* Where the map cannot draw (Expo Go), the same information as a list —
-          not a stand-in for the map, just the zones and their levels, which is
-          what the colours were carrying. Tapping one opens the same card. */}
-      {!mapsAvailable() ? (
-        <ScrollView style={styles.zoneList} contentContainerStyle={styles.zoneListBody}>
-          {twin.zones.map((zone) => {
-            const level = zones[zone.id]?.level ?? "green";
-            return (
-              <Pressable key={zone.id} style={styles.zoneRow} onPress={() => setSelectedId(zone.id)}>
-                <View style={[styles.zoneDot, { backgroundColor: LEVEL_COLOR[level] }]} />
-                <Text style={styles.zoneRowName}>{zone.name}</Text>
-                <Text style={styles.zoneRowLevel}>{t(LEVEL_KEY[level])}</Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-      ) : null}
-
       <View style={styles.topBar}>
         <Text style={styles.venueName}>{twin.name}</Text>
         <Text style={[styles.statusLine, { color: online ? C.accent : C.warn }]}>
@@ -121,20 +103,6 @@ const styles = StyleSheet.create({
   venueName: { color: C.text, fontWeight: "600", fontSize: 14 },
   statusLine: { fontSize: 12, marginTop: 2 },
   legend: { position: "absolute", bottom: 12, left: 12, right: 12 },
-  zoneList: { position: "absolute", top: 200, left: 12, right: 12, bottom: 56 },
-  zoneListBody: { gap: 6, paddingBottom: 8 },
-  zoneRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 10,
-    backgroundColor: "#0e141bee",
-    borderRadius: 10,
-    paddingVertical: 11,
-    paddingHorizontal: 12,
-  },
-  zoneDot: { width: 9, height: 9, borderRadius: 5 },
-  zoneRowName: { color: C.text, fontSize: 15, flex: 1 },
-  zoneRowLevel: { color: C.muted, fontSize: 13 },
   legendItem: {
     flexDirection: "row",
     alignItems: "center",
