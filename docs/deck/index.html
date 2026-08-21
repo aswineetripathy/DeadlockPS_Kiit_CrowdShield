@@ -1,0 +1,459 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CrowdShield — Pitch Deck</title>
+<!--
+  CrowdShield pitch deck. PRD §15, ten slides.
+
+  Self-contained on purpose: one file, no CDN, no fonts to fetch, the
+  architecture drawn as inline SVG. It opens from a USB stick on a laptop with
+  no network, which is the situation a submission deck is most likely to meet.
+  The full-detail architecture diagram lives in docs/ARCHITECTURE.md; slide 6
+  is the simplification PRD §15 asks for.
+
+  Navigate: arrow keys, space, or click. Export a PDF: Cmd/Ctrl-P, landscape,
+  background graphics on, margins none. The print stylesheet puts exactly one
+  slide on each page.
+-->
+<style>
+  :root{
+    --bg:#0b0f14; --panel:#101821; --line:#1f2b39; --ink:#e8eef6; --muted:#93a4b8;
+    --faint:#5f7186; --accent:#3ddc84; --amber:#f2c94c; --orange:#f2994a;
+    --red:#eb5757; --critical:#c81e3a; --violet:#a78bfa;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{background:var(--bg);color:var(--ink);
+    font-family:"Inter","Segoe UI",system-ui,-apple-system,sans-serif;
+    -webkit-font-smoothing:antialiased}
+  body{overflow:hidden}
+
+  .slide{
+    position:absolute;inset:0;display:none;
+    padding:5.5vh 7vw;flex-direction:column;justify-content:center;
+  }
+  .slide.on{display:flex}
+  /* PDF export. An explicit 16:9 page box rather than 100vw/100vh, so vw- and
+     vh-derived type sizes resolve against a known page rather than whatever
+     the printer guesses, and so each slide lands on exactly one page. */
+  @page{size:1600px 900px;margin:0}
+  @media print{
+    html,body{overflow:visible;height:auto;background:#0b0f14;
+      -webkit-print-color-adjust:exact;print-color-adjust:exact}
+    .slide{position:relative;display:flex !important;
+      width:1600px;height:900px;padding:64px 112px;overflow:hidden;
+      break-after:page;page-break-after:always;break-inside:avoid}
+    .slide:last-of-type{break-after:auto;page-break-after:avoid}
+    .chrome,.bar{display:none !important}
+  }
+
+  h1{font-size:clamp(30px,5.2vw,68px);line-height:1.04;letter-spacing:-.025em;font-weight:800}
+  h2{font-size:clamp(20px,2.5vw,34px);line-height:1.18;letter-spacing:-.015em;font-weight:700;
+     margin-bottom:.5em}
+  .kicker{color:var(--accent);font-size:clamp(11px,1.15vw,15px);font-weight:700;
+    letter-spacing:.16em;text-transform:uppercase;margin-bottom:1.6vh}
+  .lede{font-size:clamp(15px,1.7vw,25px);line-height:1.5;color:var(--muted);
+    max-width:44ch;margin-top:2.4vh}
+  .lede strong{color:var(--ink);font-weight:600}
+  em{color:var(--accent);font-style:normal}
+
+  .cols{display:grid;grid-template-columns:1fr 1fr;gap:4vw;align-items:center;margin-top:3vh}
+  .cols3{display:grid;grid-template-columns:repeat(3,1fr);gap:1.6vw;margin-top:3.5vh}
+
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:14px;
+    padding:2.2vh 1.5vw}
+  .card h3{font-size:clamp(13px,1.35vw,19px);font-weight:700;margin-bottom:.55em}
+  .card p{font-size:clamp(11px,1.05vw,15px);line-height:1.55;color:var(--muted)}
+
+  .stat{font-variant-numeric:tabular-nums;font-weight:800;letter-spacing:-.03em;
+    font-size:clamp(30px,4.4vw,60px);line-height:1}
+  .stat small{display:block;font-size:clamp(10px,.92vw,13px);font-weight:600;color:var(--faint);
+    letter-spacing:.1em;text-transform:uppercase;margin-top:.85em;line-height:1.4}
+
+  table{width:100%;border-collapse:collapse;margin-top:2.6vh;
+    font-size:clamp(10px,1.02vw,15px)}
+  th,td{text-align:left;padding:.85vh .8vw;border-bottom:1px solid var(--line);vertical-align:top}
+  th{color:var(--faint);font-size:clamp(9px,.82vw,12px);letter-spacing:.11em;
+    text-transform:uppercase;font-weight:700}
+  td.num{font-variant-numeric:tabular-nums;font-weight:700;color:var(--accent);white-space:nowrap}
+  td.mut{color:var(--muted)}
+
+  .eq{font-family:"SFMono-Regular",Menlo,Consolas,monospace;
+    font-size:clamp(20px,2.9vw,42px);color:var(--accent);letter-spacing:-.01em}
+  code{font-family:"SFMono-Regular",Menlo,Consolas,monospace;
+    background:#16202c;border:1px solid var(--line);border-radius:5px;
+    padding:.1em .4em;font-size:.88em;color:var(--ink)}
+
+  ul{list-style:none;margin-top:2.4vh}
+  li{position:relative;padding-left:1.5em;margin-bottom:1.35vh;
+    font-size:clamp(12px,1.22vw,18px);line-height:1.5;color:var(--muted)}
+  li::before{content:"";position:absolute;left:0;top:.62em;width:7px;height:7px;
+    border-radius:2px;background:var(--accent)}
+  li strong{color:var(--ink);font-weight:650}
+  li.no::before{background:var(--red)}
+  li.next::before{background:var(--violet)}
+
+  .arch{margin-top:3.5vh}
+  .archsvg{width:100%;height:auto;max-height:62vh;display:block}
+
+  .chrome{position:fixed;bottom:2.2vh;left:0;right:0;display:flex;
+    justify-content:space-between;align-items:center;padding:0 7vw;
+    font-size:12px;color:var(--faint);pointer-events:none}
+  .bar{position:fixed;top:0;left:0;height:2px;background:var(--accent);
+    transition:width .22s ease;z-index:5}
+  .brand{font-weight:800;letter-spacing:-.01em;color:var(--muted)}
+  .brand span{color:var(--accent)}
+
+  .two-crowds{display:grid;grid-template-columns:1fr 1fr;gap:1.4vw;margin-top:3vh}
+  .crowd{border-radius:12px;padding:2vh 1.4vw;border:1px solid}
+  .crowd.safe{background:#0e2118;border-color:#2f6f4d}
+  .crowd.kill{background:#231015;border-color:#7a2b32}
+  .crowd h4{font-size:clamp(12px,1.2vw,17px);margin-bottom:.9vh;font-weight:700}
+  .crowd .v{font-variant-numeric:tabular-nums;font-size:clamp(11px,1.05vw,15px);
+    color:var(--muted);line-height:1.75}
+  .crowd .v b{color:var(--ink)}
+  .verdict{margin-top:1.4vh;font-weight:750;font-size:clamp(12px,1.2vw,17px)}
+  .safe .verdict{color:var(--accent)} .kill .verdict{color:var(--red)}
+</style>
+</head>
+<body>
+<div class="bar" id="bar"></div>
+
+<!-- 1 ................................................................. -->
+<section class="slide on">
+  <div class="kicker">The 10-minute gap</div>
+  <h1>120+ dead in 2024.<br>110+ in 2025.</h1>
+  <p class="lede">India loses hundreds of lives a year to crowd stampedes —
+    not because nobody was watching, but because <strong>watching is not
+    predicting</strong>.</p>
+  <p class="lede">A crowd does not turn lethal because it is large. It turns
+    lethal when density and compressive flow coincide — a state that develops
+    over <em>five to fifteen minutes</em>, is entirely measurable, and is not
+    measurable by a human watching sixty monitors.</p>
+</section>
+
+<!-- 2 ................................................................. -->
+<section class="slide">
+  <div class="kicker">CrowdShield</div>
+  <h1>Predict the crush.<br>Then simulate the fix.</h1>
+  <p class="lede">CrowdShield predicts crowd crush <strong>8–10 minutes before
+    it happens</strong> by fusing anonymous phone-mesh signals with existing
+    CCTV — then simulates every available intervention on a live digital twin,
+    so authorities can see <em>which action actually works</em> before they
+    take it.</p>
+  <div class="cols3">
+    <div class="card"><h3>Command · web</h3><p>District admin and control room.
+      Live twin, risk forecasting, counterfactual simulation, incident portal,
+      voice copilot.</p></div>
+    <div class="card"><h3>Companion · mobile</h3><p>Visitors and field marshals.
+      Multilingual alerts, safest-route guidance, reporting, task dispatch.
+      Works with no network.</p></div>
+    <div class="card"><h3>Core · service</h3><p>Sensor fusion, risk engine,
+      digital twin, intervention engine, AI layer. One laptop CPU.</p></div>
+  </div>
+</section>
+
+<!-- 3 ................................................................. -->
+<section class="slide">
+  <div class="kicker">The technical thesis</div>
+  <h1>Density doesn't kill.<br>Pressure does.</h1>
+  <p class="lede">Nobody dies from headcount. They die from <strong>compression
+    and counterflow</strong>. So we model the physics of a crush, not the size
+    of a crowd.</p>
+  <p class="eq" style="margin-top:3vh">P&nbsp;=&nbsp;ρ · Var(v)&nbsp;&nbsp;&nbsp;&nbsp;∇·v&nbsp;&lt;&nbsp;0</p>
+  <div class="two-crowds">
+    <div class="crowd safe">
+      <h4>Crowd A — a queue</h4>
+      <p class="v">density <b>5.0 p/m²</b><br>velocity variance <b>0.002</b><br>
+        divergence <b>≈ 0</b></p>
+      <p class="verdict">Dense. Safe. Moving together.</p>
+    </div>
+    <div class="crowd kill">
+      <h4>Crowd B — a corridor</h4>
+      <p class="v">density <b>5.0 p/m²</b><br>velocity variance <b>0.030</b><br>
+        divergence <b>−0.4 s⁻¹</b></p>
+      <p class="verdict">Same density. Turbulent. Lethal.</p>
+    </div>
+  </div>
+  <p class="lede" style="margin-top:2.4vh">A density threshold cannot tell these
+    apart. <strong>Every alert we raise comes with its factor decomposition</strong>
+    — so the operator sees which of the two they are looking at.</p>
+</section>
+
+<!-- 4 ................................................................. -->
+<section class="slide">
+  <div class="kicker">Deployability</div>
+  <h1>No new hardware.</h1>
+  <p class="lede">The venues that need this most are the ones that cannot buy
+    equipment. So the sensor network is <strong>the phones already in people's
+    pockets</strong> and <strong>whatever cameras are already on the wall</strong>.</p>
+  <div class="cols3">
+    <div class="card"><h3>Lane A · Phone mesh</h3><p>The phone resolves its own
+      zone on-device and sends that zone. Raw GPS never leaves the handset. Works
+      at a village mela, not just a stadium.</p></div>
+    <div class="card"><h3>Lane B · Vision edge</h3><p>Any existing camera. YOLO
+      for counts, dense optical flow for the velocity field. Frames are processed
+      and discarded at the edge — numbers leave, images never do.</p></div>
+    <div class="card"><h3>Lane C · Digital twin</h3><p>A Cell Transmission Model
+      of the venue, forecasting forward. Also the thing every intervention is
+      tested against before it is taken.</p></div>
+  </div>
+  <p class="lede" style="margin-top:2.6vh">All three emit the <em>identical</em>
+    observation into the <em>identical</em> endpoint. Nothing downstream knows
+    which lane produced it — which is why any one of them can be missing and the
+    system still works.</p>
+</section>
+
+<!-- 5 ................................................................. -->
+<section class="slide">
+  <div class="kicker">Predict → prescribe</div>
+  <h1>It doesn't say <em>act</em>.<br>It says <em>which</em> act.</h1>
+  <p class="lede">When a zone goes critical, CrowdShield enumerates every legal
+    action from the twin's current state, <strong>simulates all of them</strong>,
+    and ranks them by predicted impact — before the operator decides.</p>
+  <table>
+    <tr><th>Ranked option</th><th>Peak pressure</th><th>Lead time</th><th>People at risk</th></tr>
+    <tr><td>① Make East Corridor → Inner Approach one-way outbound</td><td class="num">−88%</td>
+        <td class="num">+10.8 min</td><td class="num">−5,760</td></tr>
+    <tr><td class="mut">② Open Emergency Exit — East Corridor Relief</td><td class="num">−90%</td>
+        <td class="num">+10.8 min</td><td class="num">−5,760</td></tr>
+    <tr><td class="mut">③ One-way the corridor <em>and</em> open the Assembly Ground relief route</td>
+        <td class="num">−88%</td><td class="num">+10.8 min</td><td class="num">−5,760</td></tr>
+  </table>
+  <p class="lede" style="margin-top:2.6vh"><strong>23 candidate actions
+    simulated in 306 ms</strong>, on a 15-minute horizon, on a laptop CPU. Then
+    a human approves one. Nothing in this system ever acts on its own.</p>
+</section>
+
+<!-- 6 ................................................................. -->
+<section class="slide">
+  <div class="kicker">Architecture</div>
+  <h2>Three lanes → one schema → one brain → two surfaces</h2>
+  <div class="arch"><svg class="archsvg" viewBox="0 0 1280 430" role="img"
+       aria-label="Three sensing lanes — phone mesh, vision edge and the crowd simulator — converge on one observation endpoint, pass through the privacy gate, fusion, the risk engine and the alert gate, into the digital twin with its counterfactual engine, routing and AI copilot, all recorded in an append-only audit ledger, and out to the Command portal and the Companion app.">
+  <defs>
+    <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5f7186"/>
+    </marker>
+    <style>
+      .bx{rx:10;ry:10;stroke-width:1.5}
+      .t{fill:#e8eef6;font-weight:700;font-size:15px}
+      .d{fill:#93a4b8;font-size:12px}
+      .cap{fill:#5f7186;font-size:11px;font-weight:700;letter-spacing:.14em}
+      .ln{stroke:#5f7186;stroke-width:1.6;fill:none;marker-end:url(#ar)}
+      .grp{fill:none;stroke:#2b3849;stroke-width:1.5;stroke-dasharray:5 5;rx:14;ry:14}
+    </style>
+  </defs>
+
+  <text class="cap" x="16" y="16">THREE LANES</text>
+  <rect class="bx" x="16" y="30" width="238" height="96" fill="#0e2a20" stroke="#3ddc84"/>
+  <text class="t" x="34" y="60">Phone mesh</text>
+  <text class="d" x="34" y="82">Zone resolved on the device.</text>
+  <text class="d" x="34" y="101">Raw GPS never transmitted.</text>
+
+  <rect class="bx" x="16" y="164" width="238" height="96" fill="#0e2a20" stroke="#3ddc84"/>
+  <text class="t" x="34" y="194">Vision edge</text>
+  <text class="d" x="34" y="216">Counts and a velocity field.</text>
+  <text class="d" x="34" y="235">Frames never leave the edge.</text>
+
+  <rect class="bx" x="16" y="298" width="238" height="96" fill="#0e2a20" stroke="#3ddc84"/>
+  <text class="t" x="34" y="328">Crowd simulator</text>
+  <text class="d" x="34" y="350">42,000 agents, CTM.</text>
+  <text class="d" x="34" y="369">Also the forecasting engine.</text>
+
+  <path class="ln" d="M254,78 C286,78 286,190 316,206"/>
+  <path class="ln" d="M254,212 L316,212"/>
+  <path class="ln" d="M254,346 C286,346 286,234 316,218"/>
+
+  <text class="cap" x="324" y="150">ONE SCHEMA</text>
+  <rect class="bx" x="324" y="164" width="196" height="96" fill="#0f3038" stroke="#3ddc97" stroke-width="3"/>
+  <text class="t" x="342" y="194">One Observation</text>
+  <text class="d" x="342" y="216">POST /v1/observations</text>
+  <text class="d" x="342" y="235" font-style="italic">Nothing downstream knows</text>
+  <text class="d" x="342" y="251" font-style="italic">which lane sent it.</text>
+
+  <path class="ln" d="M520,212 L580,212"/>
+
+  <text class="cap" x="588" y="16">ONE BRAIN</text>
+  <rect class="grp" x="588" y="30" width="388" height="364"/>
+
+  <rect class="bx" x="608" y="52" width="348" height="46" fill="#2a1114" stroke="#eb5757"/>
+  <text class="t" x="626" y="72">Privacy gate</text>
+  <text class="d" x="626" y="89">k-anonymity k=5 · differential privacy ε=1.0</text>
+
+  <rect class="bx" x="608" y="112" width="348" height="46" fill="#101826" stroke="#5b8def"/>
+  <text class="t" x="626" y="132">Fusion</text>
+  <text class="d" x="626" y="149">Per-zone merge, confidence, agreement</text>
+
+  <rect class="bx" x="608" y="172" width="348" height="52" fill="#101826" stroke="#5b8def"/>
+  <text class="t" x="626" y="192">Risk engine</text>
+  <text class="d" x="626" y="209">Pressure P = ρ·σ²ᵥ · divergence · CRS · time-to-critical</text>
+
+  <rect class="bx" x="608" y="238" width="348" height="46" fill="#2a1114" stroke="#eb5757"/>
+  <text class="t" x="626" y="258">Alert gate</text>
+  <text class="d" x="626" y="275">Persistence + ≥2-modality corroboration</text>
+
+  <rect class="bx" x="608" y="298" width="348" height="52" fill="#1d1630" stroke="#a78bfa"/>
+  <text class="t" x="626" y="318">Digital twin</text>
+  <text class="d" x="626" y="335">Counterfactual engine · safe routing · AI copilot</text>
+
+  <rect class="bx" x="608" y="360" width="348" height="24" fill="#1a2430" stroke="#7f8ea3"/>
+  <text class="d" x="626" y="377">Audit ledger — append-only, hash-chained</text>
+
+  <path class="ln" d="M782,98 L782,108"/>
+  <path class="ln" d="M782,158 L782,168"/>
+  <path class="ln" d="M782,224 L782,234"/>
+  <path class="ln" d="M782,284 L782,294"/>
+
+  <path class="ln" d="M976,212 L1036,212"/>
+
+  <text class="cap" x="1044" y="150">TWO SURFACES</text>
+  <rect class="bx" x="1044" y="164" width="220" height="46" fill="#2a1f0e" stroke="#f2994a"/>
+  <text class="t" x="1062" y="192">Command · web</text>
+
+  <rect class="bx" x="1044" y="224" width="220" height="46" fill="#2a1f0e" stroke="#f2994a"/>
+  <text class="t" x="1062" y="252">Companion · phone</text>
+</svg></div>
+</section>
+
+<!-- 7 ................................................................. -->
+<section class="slide">
+  <div class="kicker">The full loop</div>
+  <h1>Eight minutes, end to end.</h1>
+  <ul>
+    <li><strong>Detect.</strong> Fused phone-mesh, camera and twin state. Crush
+      Risk Score 79.2 on the East Corridor, raised on the <em>forecast</em>, not
+      the observation.</li>
+    <li><strong>Corroborate.</strong> Three independent modalities agree before
+      anything fires. False alarms are the number-one reason safety tech gets
+      switched off.</li>
+    <li><strong>Explain.</strong> Pressure 44%, density 30%, counterflow 8% —
+      the decomposition sums to 100% and is shown, not hidden behind a score.</li>
+    <li><strong>Prescribe.</strong> 23 options simulated, three ranked, deltas
+      shown, counterfactual curve overlaid on the live forecast.</li>
+    <li><strong>Approve.</strong> A human clicks. The twin reconfigures.</li>
+    <li><strong>Act.</strong> Phones get a calm message in <em>eight languages</em>
+      with the safest way out. Marshals get assignments. Both on real devices.</li>
+    <li><strong>Verify.</strong> Predicted peak CRS 1.8 · observed 3.2. The
+      system is held to what it told you.</li>
+  </ul>
+</section>
+
+<!-- 8 ................................................................. -->
+<section class="slide">
+  <div class="kicker">Data ethics</div>
+  <h1>Privacy is the architecture,<br>not a policy page.</h1>
+  <p class="lede">A crowd-safety system that surveils the crowd will never be
+    deployed. Ours <strong>mathematically cannot identify anyone</strong> —
+    because identity is never represented.</p>
+  <div class="cols3">
+    <div class="card"><h3>What we never collect</h3><p>No name. No phone number.
+      No device ID. No coordinates. No faces. No images. Post one and the API
+      answers <code>422</code> — it is refused, not ignored.</p></div>
+    <div class="card"><h3>What protects the counts</h3><p>k-anonymity
+      suppression at k=5. Laplace differential privacy, ε=1.0. Ephemeral IDs
+      rotating every 15 minutes. On-device zone resolution.</p></div>
+    <div class="card"><h3>What proves it</h3><p>Zero biometric code in the
+      repository — not disabled, absent. Human approval on every action. A
+      SHA-256 hash-chained audit ledger. DPDP Act 2023 mapping.</p></div>
+  </div>
+  <p class="lede" style="margin-top:2.4vh">The consent screen offers two equally
+    weighted answers, and <strong>"Alerts only" is fully functional</strong> —
+    your phone still resolves your zone, still warns you, still routes you out.
+    It just transmits nothing.</p>
+</section>
+
+<!-- 9 ................................................................. -->
+<section class="slide">
+  <div class="kicker">It works</div>
+  <h1>Measured, not claimed.</h1>
+  <table>
+    <tr><th>Metric</th><th>Target</th><th>Measured</th><th>How</th></tr>
+    <tr><td>Alert lead time</td><td class="mut">8–10 min</td><td class="num">8.6 min</td>
+        <td class="mut">Alert at t=21.2 vs. observed Red at t=29.8, <code>darshan-surge</code></td></tr>
+    <tr><td>False alarms</td><td class="mut">0</td><td class="num">0</td>
+        <td class="mut">2 h of <code>busy-but-safe</code>, 76,000 people at peak capacity</td></tr>
+    <tr><td>Tick latency, 14 zones</td><td class="mut">&lt; 500 ms</td><td class="num">2.9 ms</td>
+        <td class="mut">Mean; p95 11.3 ms. Fuse + risk + gate</td></tr>
+    <tr><td>Counterfactual sweep</td><td class="mut">&lt; 3 s</td><td class="num">306 ms</td>
+        <td class="mut">23 candidates, 15-minute horizon</td></tr>
+    <tr><td>Simulated population</td><td class="mut">≥ 40,000</td><td class="num">42,000</td>
+        <td class="mut">Cell Transmission Model over 14 zones</td></tr>
+    <tr><td>Corroborating modalities</td><td class="mut">≥ 2</td><td class="num">3</td>
+        <td class="mut">Camera + phone-mesh + twin on the critical zone</td></tr>
+    <tr><td>Languages</td><td class="mut">8</td><td class="num">8</td>
+        <td class="mut">Compiler-enforced completeness across the app</td></tr>
+    <tr><td>Automated tests</td><td class="mut">—</td><td class="num">462</td>
+        <td class="mut">Including both scenarios replayed through the real pipeline</td></tr>
+  </table>
+  <p class="lede" style="margin-top:2.2vh">Everything above runs on
+    <strong>one laptop CPU</strong>. No GPU. No database server. No API key in
+    the safety path.</p>
+</section>
+
+<!-- 10 ................................................................ -->
+<section class="slide">
+  <div class="kicker">Roadmap &amp; honesty</div>
+  <h1>What's next — and what we didn't build.</h1>
+  <div class="cols">
+    <div>
+      <h2 style="font-size:clamp(14px,1.5vw,20px);color:var(--violet)">Next</h2>
+      <ul>
+        <li class="next">BLE-scan density for indoor venues where GPS fails</li>
+        <li class="next">IVR and SMS fallback for feature phones</li>
+        <li class="next">A <strong>learned residual</strong> on top of the analytic
+          score, trained on real deployments</li>
+        <li class="next">Drone and body-cam feeds as extra Lane B sources</li>
+        <li class="next">Multi-venue tenancy with a district rollup</li>
+        <li class="next">Federated calibration — venues share parameters, never data</li>
+      </ul>
+    </div>
+    <div>
+      <h2 style="font-size:clamp(14px,1.5vw,20px);color:var(--red)">Not built, and we say so</h2>
+      <ul>
+        <li class="no">No trained deep-learning forecast model. With no labelled
+          stampede data it would have been fitted to our own simulator —
+          <strong>circular, and we won't pretend otherwise</strong></li>
+        <li class="no">No production auth or RBAC</li>
+        <li class="no">No server-side persistence across a restart</li>
+        <li class="no">No crowd-counting accuracy benchmark. We calibrate; we do
+          not benchmark</li>
+        <li class="no">No real SMS/IVR gateway — designed and stubbed</li>
+      </ul>
+    </div>
+  </div>
+  <p class="lede" style="margin-top:1.6vh;max-width:none">Naming the limits is a
+    credibility move, not a weakness. Every deviation from the spec is written
+    down in <code>docs/TECH_CHOICES.md</code>, and every privacy claim is
+    <em>checkable with one command</em> in <code>docs/PRIVACY_AND_COMPLIANCE.md</code>.</p>
+</section>
+
+<div class="chrome">
+  <div class="brand">CROWD<span>SHIELD</span></div>
+  <div><span id="n">1</span> / 10</div>
+</div>
+
+<script>
+  const slides = [...document.querySelectorAll('.slide')];
+  let i = 0;
+  function show(k){
+    i = Math.max(0, Math.min(slides.length - 1, k));
+    slides.forEach((s, j) => s.classList.toggle('on', j === i));
+    document.getElementById('n').textContent = i + 1;
+    document.getElementById('bar').style.width =
+      ((i + 1) / slides.length * 100) + '%';
+    try { location.hash = String(i + 1); } catch (e) {}
+  }
+  addEventListener('keydown', e => {
+    if (['ArrowRight','ArrowDown',' ','PageDown','n'].includes(e.key)) { e.preventDefault(); show(i + 1); }
+    if (['ArrowLeft','ArrowUp','PageUp','p'].includes(e.key))         { e.preventDefault(); show(i - 1); }
+    if (e.key === 'Home') show(0);
+    if (e.key === 'End')  show(slides.length - 1);
+  });
+  addEventListener('click', e => { if (!e.target.closest('a')) show(i + (e.clientX > innerWidth / 3 ? 1 : -1)); });
+  const start = parseInt((location.hash || '').slice(1), 10);
+  show(Number.isFinite(start) && start > 0 ? start - 1 : 0);
+</script>
+</body>
+</html>
