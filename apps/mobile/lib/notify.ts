@@ -141,12 +141,6 @@ export function alertDataOf(response: ExpoNotifications.NotificationResponse): A
  * a hook's state because it must survive a screen unmounting. */
 const notified = new Set<string>();
 
-/** Forget what has been notified — used when the operator resets the
- * scenario, so a rehearsal can be run twice. */
-export function resetNotified(): void {
-  notified.clear();
-}
-
 export interface NotifyOptions {
   alerts: Alert[];
   /** The zone this phone is in. `null` means notify about nothing: a person

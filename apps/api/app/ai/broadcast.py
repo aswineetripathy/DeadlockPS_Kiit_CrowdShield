@@ -152,10 +152,21 @@ def review_draft(draft: BroadcastDraft, expected: list[str]) -> list[str]:
     """
     problems: list[str] = []
     for field in ("languages", "sms_short", "pa_script"):
-        got = set(getattr(draft, field))
-        missing = sorted(set(expected) - got)
+        texts: dict[str, str] = getattr(draft, field)
+        missing = sorted(set(expected) - set(texts))
         if missing:
             problems.append(f"{field} is missing {', '.join(missing)}")
+        # A key can be present and still carry nothing. Live testing against a
+        # free model produced `languages: {"en": "en", "hi": "hi", ...}` — the
+        # schema satisfied, every language "present", and not one announcement
+        # in it. That is worse than a missing key, because a missing key is
+        # visibly missing; this reads as a filled-in draft until somebody looks.
+        for code in sorted(set(expected) & set(texts)):
+            text = texts[code].strip()
+            if not text:
+                problems.append(f"{field}[{code}] is empty")
+            elif text.lower() == code.lower():
+                problems.append(f"{field}[{code}] is the language code, not an announcement")
 
     english = draft.languages.get("en", "").lower()
     if draft.severity != "urgent":

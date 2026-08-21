@@ -117,6 +117,18 @@ whatever arrives, unwraps a decorated envelope (`_json_object`), and
 distinguishes a truncated reply from a wrong one; a model that cannot produce
 the object still fails, and fails legibly.
 
+Re-run on 2026-08-21, three live calls to the same free model: two answered
+503 *"hit its output cap before finishing its BroadcastDraft"* — the documented
+failure — and one got a `BroadcastDraft` through the schema whose `languages`
+map was `{"en": "en", "hi": "hi", …}`: every key present, every value the key,
+with the model's own deliberation ("Wait need proper Kannada. Let's craft:")
+left inside two of the strings. `review_draft` flagged the missing keys and
+nothing else, because a filled map of the wrong thing is not a missing map.
+It now also flags a translation that is empty or that is merely its own
+language code, which is the cheap half of the check; the half that cannot be
+automated here — whether eight translations are *good* — is still §10's
+limitation.
+
 To re-check the catalogue:
 
 ```sh
@@ -396,7 +408,10 @@ measured matrix. What this established is that the *handling* is right:
 half-built draft, `POST /v1/incidents` falls back to the heuristic clusterer
 and labels itself `normalised_by: "heuristic"`, and neither failure touches
 anything else on the screen. Two hardening fixes came out of it — envelope
-unwrapping and a truncation-specific error — both with tests.
+unwrapping and a truncation-specific error — both with tests. A third came out
+of re-running it on 2026-08-21 (§3): a draft can satisfy the schema and still
+contain no announcements, so `review_draft` now flags a translation that is
+empty or that is only its own language code.
 
 Structured output has still never *succeeded* against Anthropic, which is the
 provider it was written for.

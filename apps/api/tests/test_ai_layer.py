@@ -373,6 +373,22 @@ def test_the_same_wording_is_allowed_when_it_is_actually_urgent():
     assert not any("alarming" in p for p in review_draft(ok, ["en"]))
 
 
+def test_review_catches_a_present_but_empty_translation():
+    bad = draft(sms_short={**draft().sms_short, "hi": "   "})
+    assert any("sms_short[hi] is empty" in p for p in review_draft(bad, ["hi"]))
+
+
+def test_review_catches_a_translation_that_is_just_the_language_code():
+    """What a free model actually returned on 2026-08-21: every key present,
+    every value the key. The missing-key check passes it; nothing else would
+    have, so the operator would have approved eight announcements that say
+    "hi", "ta", "te"."""
+    bad = draft(languages={"en": "en", "hi": "hi"})
+    problems = review_draft(bad, ["en", "hi"])
+    assert any("languages[en] is the language code" in p for p in problems)
+    assert any("languages[hi] is the language code" in p for p in problems)
+
+
 def test_review_catches_an_sms_over_the_gsm_limit():
     bad = draft(sms_short={**draft().sms_short, "hi": "x" * 200})
     assert any("over the 160" in p for p in review_draft(bad, ["hi"]))
