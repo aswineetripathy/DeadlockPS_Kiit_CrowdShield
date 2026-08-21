@@ -1,0 +1,10 @@
+# Lane B's real detector — the one PRD §5.3 specifies.
+#
+# Split out from requirements.txt because it pulls in torch, which is roughly a
+# gigabyte and which nothing else in the system needs. Without it everything
+# still runs: `app/vision/detect.py` falls back to the blob detector, says so,
+# and the error message names this file.
+#
+#   pip install -r requirements-vision.txt
+-r requirements.txt
+ultralytics>=8.3

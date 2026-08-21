@@ -6,11 +6,18 @@ Season 3, Round 2. Full product spec, phase plan, and design rationale:
 
 ## Status
 
-**Phases 0–6 complete** — foundations, digital twin & crowd simulator, the
-risk engine with alerting, multi-modal sensing & fusion, the command portal,
-the counterfactual intervention engine, and the AI layer. Phases 7–8
-(Companion completion & privacy hardening, deliverables) are not started —
-see the phase plan in the PRD for what's next.
+**Phases 0–8 complete**, bar one deliverable — foundations, the digital twin
+and crowd simulator, the risk engine with alerting, multi-modal sensing and
+fusion, the command portal, the counterfactual intervention engine, the AI
+layer, the Companion app with privacy hardening, and the submission
+deliverables.
+
+**Outstanding: the demo video**, which needs a screen recorder and a voice.
+Everything it depends on is built and running, and
+[`docs/DEMO_SCRIPT.md`](docs/DEMO_SCRIPT.md) is the shot-by-shot script with
+the command that produces each beat and the real number that will be on
+screen. [`docs/SUBMISSION.md`](docs/SUBMISSION.md) marks the whole Definition
+of Done, including the rows that are not ticked.
 
 The AI layer runs on either of two providers, chosen by environment:
 
@@ -162,19 +169,32 @@ Open the dashboard, hit play. Each app's own README has more detail.
 
 ```
 apps/
-  api/         FastAPI backend — twin, simulator, risk engine, (later) AI layer
+  api/         FastAPI backend — twin, simulator, fusion, risk, interventions, AI
   dashboard/   Command portal — Vite + React + MapLibre
   mobile/      Companion app — Expo + React Native
 data/
   venue/       Generated venue graph (apps/api/scripts/gen_twin.py)
   scenarios/   Scripted CTM scenarios — the surge, and the benign control run
+  calib/       Camera homography for the vision lane
 docs/
-  PRD.md           The build contract — read this first
-  RISK_MODEL.md    How risk is scored, how it's calibrated, what it measures
-  INTERVENTIONS.md What the engine recommends, how it ranks, what it proves
-  AI_LAYER.md      The copilot, broadcasts, clustering — and what isn't verified
+  PRD.md                     The build contract — read this first
+  ARCHITECTURE.md            The architecture diagram, the module map, the tick
+  TECH_CHOICES.md            Every stack decision, and what each one cost
+  PRIVACY_AND_COMPLIANCE.md  Controls matrix, DPDP mapping, checks you can run
+  API.md                     HTTP + WebSocket reference, generated from OpenAPI
+  RISK_MODEL.md              How risk is scored, how it's calibrated
+  INTERVENTIONS.md           What the engine recommends, and what it proves
+  AI_LAYER.md                The copilot, broadcasts — and what isn't verified
+  COMPANION.md               The phone app, its privacy boundary, offline mode
+  DEMO_SCRIPT.md             The demo video, shot by shot
+  SUBMISSION.md              Definition of Done, marked honestly
+  deck/index.html            The pitch deck — 10 slides, prints to PDF
 config.yaml    Every calibration constant in the system (PRD Appendix B)
 ```
+
+**Start here:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for what talks to
+what, [`docs/SUBMISSION.md`](docs/SUBMISSION.md) for what is done and what is
+not.
 
 ## Honesty notes
 
