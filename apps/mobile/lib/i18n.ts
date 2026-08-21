@@ -84,6 +84,7 @@ const en = {
   "route.why": "Why this way",
   "route.same": "This is also the shortest way.",
   "route.none": "No route available right now.",
+  "route.unchecked": "Cannot check the safest way out right now.",
   "route.cached": "Saved route — the venue may have changed.",
 
   "alerts.none": "No alerts near you.",
@@ -175,6 +176,7 @@ const hi: Record<StringKey, string> = {
   "route.why": "यह रास्ता क्यों",
   "route.same": "यही सबसे छोटा रास्ता भी है।",
   "route.none": "अभी कोई रास्ता उपलब्ध नहीं है।",
+  "route.unchecked": "अभी सबसे सुरक्षित रास्ता जांचा नहीं जा सकता।",
   "route.cached": "सहेजा गया रास्ता — परिसर की स्थिति बदल सकती है।",
 
   "alerts.none": "आपके पास कोई चेतावनी नहीं है।",
@@ -264,6 +266,7 @@ const bn: Record<StringKey, string> = {
   "route.why": "কেন এই পথ",
   "route.same": "এটিই সবচেয়ে সংক্ষিপ্ত পথও।",
   "route.none": "এখন কোনো পথ পাওয়া যাচ্ছে না।",
+  "route.unchecked": "এখন নিরাপদতম পথ যাচাই করা যাচ্ছে না।",
   "route.cached": "সংরক্ষিত পথ — পরিস্থিতি বদলে থাকতে পারে।",
 
   "alerts.none": "আপনার কাছে কোনো সতর্কতা নেই।",
@@ -353,6 +356,7 @@ const mr: Record<StringKey, string> = {
   "route.why": "हा मार्ग का",
   "route.same": "हाच सर्वात जवळचा मार्गही आहे.",
   "route.none": "सध्या कोणताही मार्ग उपलब्ध नाही.",
+  "route.unchecked": "सध्या सर्वात सुरक्षित मार्ग तपासता येत नाही.",
   "route.cached": "जतन केलेला मार्ग — परिस्थिती बदललेली असू शकते.",
 
   "alerts.none": "तुमच्या जवळ कोणतीही सूचना नाही.",
@@ -442,6 +446,7 @@ const ta: Record<StringKey, string> = {
   "route.why": "ஏன் இந்த வழி",
   "route.same": "இதுவே குறுகிய வழியும் ஆகும்.",
   "route.none": "இப்போது வழி எதுவும் இல்லை.",
+  "route.unchecked": "பாதுகாப்பான வழியை இப்போது சரிபார்க்க முடியவில்லை.",
   "route.cached": "சேமித்த வழி — நிலைமை மாறியிருக்கலாம்.",
 
   "alerts.none": "உங்கள் அருகில் எச்சரிக்கை இல்லை.",
@@ -531,6 +536,7 @@ const te: Record<StringKey, string> = {
   "route.why": "ఈ దారి ఎందుకు",
   "route.same": "ఇదే అతి దగ్గరి దారి కూడా.",
   "route.none": "ప్రస్తుతం దారి అందుబాటులో లేదు.",
+  "route.unchecked": "ఇప్పుడు సురక్షితమైన మార్గాన్ని తనిఖీ చేయలేము.",
   "route.cached": "సేవ్ చేసిన దారి — పరిస్థితి మారి ఉండవచ్చు.",
 
   "alerts.none": "మీ దగ్గర హెచ్చరికలు లేవు.",
@@ -620,6 +626,7 @@ const kn: Record<StringKey, string> = {
   "route.why": "ಈ ದಾರಿ ಏಕೆ",
   "route.same": "ಇದೇ ಅತಿ ಹತ್ತಿರದ ದಾರಿಯೂ ಆಗಿದೆ.",
   "route.none": "ಈಗ ಯಾವ ದಾರಿಯೂ ಲಭ್ಯವಿಲ್ಲ.",
+  "route.unchecked": "ಈಗ ಸುರಕ್ಷಿತ ಮಾರ್ಗವನ್ನು ಪರಿಶೀಲಿಸಲು ಆಗುತ್ತಿಲ್ಲ.",
   "route.cached": "ಉಳಿಸಿದ ದಾರಿ — ಪರಿಸ್ಥಿತಿ ಬದಲಾಗಿರಬಹುದು.",
 
   "alerts.none": "ನಿಮ್ಮ ಹತ್ತಿರ ಯಾವ ಎಚ್ಚರಿಕೆಯೂ ಇಲ್ಲ.",
@@ -709,6 +716,7 @@ const or: Record<StringKey, string> = {
   "route.why": "ଏହି ବାଟ କାହିଁକି",
   "route.same": "ଏହା ହିଁ ସବୁଠାରୁ ଛୋଟ ବାଟ ମଧ୍ୟ।",
   "route.none": "ବର୍ତ୍ତମାନ କୌଣସି ବାଟ ଉପଲବ୍ଧ ନାହିଁ।",
+  "route.unchecked": "ବର୍ତ୍ତମାନ ସୁରକ୍ଷିତ ବାଟ ଯାଞ୍ଚ କରାଯାଇପାରୁନାହିଁ।",
   "route.cached": "ସଞ୍ଚିତ ବାଟ — ପରିସ୍ଥିତି ବଦଳି ଥାଇପାରେ।",
 
   "alerts.none": "ଆପଣଙ୍କ ପାଖରେ କୌଣସି ସତର୍କତା ନାହିଁ।",

@@ -13,7 +13,7 @@
 // `lastUpdated` is what the staleness banner reads, and it is the time the
 // data *arrived*, not the time it was asked for.
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
 import { api } from "./api";
@@ -35,6 +35,7 @@ const KV = {
   lang: "lang",
   marshalId: "marshal_id",
   marshalName: "marshal_name",
+  simulatedZone: "dev_simulated_zone",
 } as const;
 
 const POLL_INTERVAL_MS = 4000;
@@ -65,6 +66,26 @@ export interface AppState {
   /** The zone this phone is in, when it is in one. */
   zoneId: string | null;
 
+  /** **Development only.** Stand in a zone without being in it.
+   *
+   * The venue is a real place with real coordinates (Bhubaneswar), and the
+   * point-in-polygon test in lib/geo.ts is honest about a phone that is
+   * somewhere else — it says so, which is the correct answer and a useless one
+   * if you are trying to test the app from anywhere on Earth except that
+   * field.
+   *
+   * So this substitutes the resolved zone at its source, which means every
+   * consumer — Home, the route origin, report tagging, marshal presence, the
+   * notification filter — exercises exactly the code it would in the venue.
+   * It is not a second notion of "your zone"; there is still only one.
+   *
+   * `__DEV__`-gated, so it cannot exist in a release build: a stored value is
+   * ignored there and the control is never rendered. It does not touch the
+   * privacy boundary — still zone-level, still transmitted only with consent.
+   */
+  simulatedZoneId: string | null;
+  setSimulatedZoneId: (zoneId: string | null) => Promise<void>;
+
   online: boolean;
   lastUpdated: Date | null;
   refresh: () => void;
@@ -88,6 +109,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>("en");
   const [marshalId, setMarshalId] = useState("");
   const [marshalName, setMarshalName] = useState("");
+  const [simulatedZoneId, setSimulatedZoneIdState] = useState<string | null>(null);
 
   const [twin, setTwin] = useState<TwinVenue | null>(null);
   const [zones, setZones] = useState<Record<string, ZoneState>>({});
@@ -118,6 +140,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (!storedId) await kvSet(KV.marshalId, id);
       setMarshalId(id);
       setMarshalName(storedName || "");
+      if (__DEV__) {
+        setSimulatedZoneIdState((await kvGet(KV.simulatedZone)) || null);
+      }
 
       // §10.3: the map and the zone list must render with no network at all.
       const [cachedTwin, cachedState, cachedAlerts] = await Promise.all([
@@ -200,7 +225,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
   // The resolver runs for anyone who has answered the consent question at
   // all: knowing your own zone is how you get a zone-scoped alert and a route
   // out. Only the reporter is gated on "contribute".
-  const device = useDeviceZone(twin, ready && consent !== null);
+  const resolved = useDeviceZone(twin, ready && consent !== null);
+  // Substituted at the source, so there is exactly one "your zone" in the app.
+  const device = useMemo<DeviceZone>(
+    () =>
+      __DEV__ && simulatedZoneId
+        ? { ...resolved, zoneId: simulatedZoneId, located: true }
+        : resolved,
+    [resolved, simulatedZoneId],
+  );
   useMeshReporter(device, consent === "contribute");
 
   // -- A marshal's phone reports in, so the roster is real ----------------
@@ -235,6 +268,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     await Promise.all([kvSet(KV.marshalId, id), kvSet(KV.marshalName, name)]);
   }, []);
 
+  const setSimulatedZoneId = useCallback(async (zoneId: string | null) => {
+    setSimulatedZoneIdState(zoneId);
+    await kvSet(KV.simulatedZone, zoneId ?? "");
+  }, []);
+
   const refreshQueue = useCallback(() => {
     queuedReportCount().then(setQueued);
   }, []);
@@ -253,6 +291,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setRole,
       setLang,
       setMarshalIdentity,
+      simulatedZoneId,
+      setSimulatedZoneId,
       t,
       twin,
       zones,
@@ -267,7 +307,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
     }),
     [
       ready, consent, role, lang, marshalId, marshalName, setConsent, setRole, setLang,
-      setMarshalIdentity, t, twin, zones, alerts, device, online, lastUpdated, queued, refreshQueue,
+      setMarshalIdentity, simulatedZoneId, setSimulatedZoneId, t, twin, zones, alerts, device,
+      online, lastUpdated, queued, refreshQueue,
     ],
   );
 
@@ -297,12 +338,4 @@ export function useStaleness(): string | null {
 export function useZoneState(zoneId: string | null | undefined): ZoneState | null {
   const { zones } = useApp();
   return zoneId ? (zones[zoneId] ?? null) : null;
-}
-
-/** Ref-stable access to the poll loop for screens that want a manual retry. */
-export function useRefreshOnFocus(): () => void {
-  const { refresh } = useApp();
-  const ref = useRef(refresh);
-  ref.current = refresh;
-  return useCallback(() => ref.current(), []);
 }

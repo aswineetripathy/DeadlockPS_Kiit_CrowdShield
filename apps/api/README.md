@@ -26,10 +26,19 @@ server runs normally and `GET /v1/ai/status` says what is missing.
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
 ```
 
 `GET /healthz` should return `{"ok": true, "venue": "mela-ground"}`.
+
+**`--host 0.0.0.0` is not optional if a phone is involved.** Uvicorn binds
+to `127.0.0.1` by default, which is the dev machine and nothing else. The
+Companion resolves its API host from the dev server it downloaded its bundle
+from, so it will correctly ask `http://<your-lan-ip>:8000` — and get nothing,
+on every endpoint, for ever. Check it from another device on the same
+network with `curl http://<your-lan-ip>:8000/healthz` before blaming the app;
+a host-based firewall (Fedora ships `firewalld` on by default) will block it
+even when uvicorn is bound correctly.
 
 ## Test
 

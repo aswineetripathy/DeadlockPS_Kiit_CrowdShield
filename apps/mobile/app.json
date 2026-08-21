@@ -20,7 +20,9 @@
       "predictiveBackGestureEnabled": false,
       "package": "dev.crowdshield.companion",
       "permissions": [
-        "POST_NOTIFICATIONS"
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.ACCESS_COARSE_LOCATION",
+        "android.permission.ACCESS_FINE_LOCATION"
       ]
     },
     "web": {
@@ -57,6 +59,12 @@
     ],
     "experiments": {
       "typedRoutes": true
+    },
+    "extra": {
+      "router": {},
+      "eas": {
+        "projectId": "ac3c2543-0442-4e3b-8526-f854c43954bf"
+      }
     }
   }
 }

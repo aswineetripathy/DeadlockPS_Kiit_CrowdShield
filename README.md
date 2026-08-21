@@ -143,7 +143,7 @@ Three processes, three terminals:
 cd apps/api
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
-uvicorn app.main:app --reload --port 8000
+uvicorn app.main:app --reload --host 0.0.0.0 --port 8000   # 0.0.0.0, or a phone cannot reach it
 
 # 2. Dashboard
 cd apps/dashboard
@@ -153,8 +153,7 @@ npm run dev   # http://localhost:5173
 # 3. Mobile (optional — needs a phone with Expo Go, or a simulator)
 cd apps/mobile
 npm install
-cp .env.example .env
-npx expo start
+npx expo start          # finds the backend on this machine; see .env.example
 ```
 
 Open the dashboard, hit play. Each app's own README has more detail.
@@ -234,27 +233,37 @@ above were found by looking, and would be found by looking again. That is the
 honest state of it, and a test harness is a Phase 8 decision, not a claim to
 make now.
 
-**Notifications need a development build; the rest of the app runs in Expo
-Go.** A physical Android test found why: `expo-notifications` dropped Android
-notification support from Expo Go in SDK 53, and its handler module calls
-`requireNativeModule` while its own body evaluates — so a static import threw,
-`app/_layout.tsx` never finished evaluating, and expo-router reported "missing
-the required default export" about a file whose default export is right there.
-`react-native-maps` turned out to do the same thing —
-`TurboModuleRegistry.getEnforcing('RNMapsAirModule')` at import, and being a
-*third-party* native module it is not in the Expo Go client at all. Both are
-now loaded lazily (`import type` for the types, a guarded `require` for the
-runtime) behind one owning module each, so Expo Go launches and the data,
-navigation, storage, i18n and consent layers are all testable there, while a
-development build keeps both capabilities entirely intact — no stub, no
-substitute. A startup-surface audit (29 modules, 13 packages) asserts that no
-third-party native module is imported eagerly. `docs/COMPANION.md` §5 has the
-diagnosis and §8 says which runtime each Phase 7 test belongs on.
+**Notifications need a development build; everything else in the app runs in
+Expo Go.** A physical Android test found why: `expo-notifications` dropped
+Android notification support from Expo Go in SDK 53, and its handler module
+calls `requireNativeModule` while its own body evaluates — so a static import
+threw, `app/_layout.tsx` never finished evaluating, and expo-router reported
+"missing the required default export" about a file whose default export is
+right there. It is now loaded lazily (`import type` for the types, a guarded
+`require` for the runtime) behind one owning module, with the capability
+entirely intact on a development build — no stub, no substitute.
+
+`react-native-maps` did the same thing at import, and being a *third-party*
+native module it is not in the Expo Go client at all. That one is not lazily
+loaded — it is **gone**. On Android it renders through the Google Maps SDK,
+which needs a billed API key, a native rebuild and a live tile server in order
+to draw fourteen rectangles the app already had the coordinates for. The
+Companion now draws the venue as a plan from the twin's own geometry, in
+positioned views, with no map library and nothing to fetch — which is what
+makes the airplane-mode map a property of the code rather than a hope about a
+tile cache. A startup-surface audit (29 modules, 13 packages) asserts that no
+third-party native module is imported eagerly, and a string scan of the
+exported bundle finds no map SDK and no tile host in it.
+`docs/COMPANION.md` §5 has the diagnosis and §8 says which runtime each Phase 7
+test belongs on.
 
 Short of that build, the app type-checks clean, bundles clean for Android
 through Metro, passes 21/21 `expo-doctor` checks, and `expo prebuild` produces
 a valid native project with the right applicationId and permissions — but no
 screen has rendered, no notification has fired and no camera has opened here.
+The venue plan's projection is checked in Node against the real twin and the
+backend's own `zone_centroid_m`, which is a proof about the geometry and not
+about the pixels.
 Phase 7's exit gate is specifically an on-device, airplane-mode test, and it
 has not been run. The offline logic it exercises is
 written and reviewable (`lib/db.ts`, and the cache-first reads and queue flush

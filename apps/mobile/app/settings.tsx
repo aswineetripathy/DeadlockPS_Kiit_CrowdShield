@@ -12,7 +12,8 @@ import { Button, C, Card, Heading, Muted, Screen } from "../lib/ui";
  * immediately — no save button, because a settings screen with an unsaved
  * state is a settings screen people get wrong. */
 export default function SettingsScreen() {
-  const { t, lang, setLang, role, setRole, marshalId, marshalName, setMarshalIdentity } = useApp();
+  const { t, lang, setLang, role, setRole, marshalId, marshalName, setMarshalIdentity,
+    twin, zoneId, simulatedZoneId, setSimulatedZoneId } = useApp();
   const [name, setName] = useState(marshalName);
 
   async function switchRole(next: "visitor" | "marshal") {
@@ -77,6 +78,45 @@ export default function SettingsScreen() {
       </Card>
 
       <Button label={t("privacy.title")} onPress={() => router.push("/privacy")} />
+
+      {/* Development only — `__DEV__` is false in a release build, so this
+          whole block compiles away and the stored value is ignored. The venue
+          is a real place with real coordinates; a phone anywhere else is
+          correctly told it is outside, which is useless when the thing you are
+          testing is the app. Not translated: it is never shipped. */}
+      {__DEV__ ? (
+        <Card>
+          <Heading>Simulate your zone</Heading>
+          <Muted>
+            Development only. The venue is at 20.30°N, 85.84°E — pick a zone to test from anywhere.
+          </Muted>
+          <View style={styles.chips}>
+            <Pressable
+              accessibilityRole="button"
+              accessibilityState={{ selected: simulatedZoneId === null }}
+              onPress={() => setSimulatedZoneId(null)}
+              style={[styles.chip, simulatedZoneId === null && styles.chipOn]}
+            >
+              <Text style={[styles.chipText, simulatedZoneId === null && styles.chipTextOn]}>
+                Real GPS{zoneId && simulatedZoneId === null ? ` · ${zoneId}` : ""}
+              </Text>
+            </Pressable>
+            {(twin?.zones ?? []).map((zone) => (
+              <Pressable
+                key={zone.id}
+                accessibilityRole="button"
+                accessibilityState={{ selected: zone.id === simulatedZoneId }}
+                onPress={() => setSimulatedZoneId(zone.id)}
+                style={[styles.chip, zone.id === simulatedZoneId && styles.chipOn]}
+              >
+                <Text style={[styles.chipText, zone.id === simulatedZoneId && styles.chipTextOn]}>
+                  {zone.id} {zone.name}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        </Card>
+      ) : null}
     </Screen>
   );
 }

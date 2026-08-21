@@ -3,12 +3,17 @@ import { useCallback, useEffect, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
 import { VenueMap, zoneCentroids } from "../../components/venue-map";
-import { api } from "../../lib/api";
+import { API_BASE_URL, ApiError, api } from "../../lib/api";
 import { useApp } from "../../lib/app-state";
 import { CACHE_KEYS, cacheGet, cachePut } from "../../lib/db";
 import { LEVEL_COLOR } from "../../lib/risk";
 import { Body, Button, C, Card, Heading, Loading, Muted, Screen } from "../../lib/ui";
 import type { RiskLevel, SafeRoute, TwinVenue } from "../../lib/types";
+
+/** Why there is no route on screen. `blocked` is the venue's answer; anything
+ * else is this phone's, and the screen must not present the second as the
+ * first. */
+type Failure = "blocked" | "unchecked";
 
 /** PRD §10.1's Safe Route, and §10.3's reason for existing.
  *
@@ -35,6 +40,7 @@ export default function RouteScreen() {
   const [route, setRoute] = useState<SafeRoute | null>(null);
   const [fromCache, setFromCache] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [failure, setFailure] = useState<Failure | null>(null);
 
   const load = useCallback(async () => {
     if (!origin) return;
@@ -49,10 +55,22 @@ export default function RouteScreen() {
       const fresh = await api.getSafeRoute(origin, "EXIT");
       setRoute(fresh);
       setFromCache(false);
+      setFailure(null);
       await cachePut(CACHE_KEYS.route(origin), fresh);
-    } catch {
-      // Offline, or no route. Whatever came out of the cache stays on screen,
-      // labelled as saved.
+    } catch (error) {
+      // **Why this catch is no longer empty.** Whatever came out of the cache
+      // still stays on screen labelled as saved — but when there is nothing
+      // cached, the screen has to say something, and it used to say "No route
+      // available right now" whatever had happened.
+      //
+      // Only one of the two causes justifies that sentence. A 409 is the
+      // routing engine reporting, from live twin state, that every way out of
+      // this zone is shut — true, and worth saying plainly. Anything else is
+      // this phone not having got an answer, and telling someone in a crowd
+      // that there is no way out because their signal dropped is the same
+      // class of mistake as showing them a shortest path under a heading that
+      // says "safest".
+      setFailure(error instanceof ApiError && error.status === 409 ? "blocked" : "unchecked");
     } finally {
       setLoading(false);
     }
@@ -73,12 +91,18 @@ export default function RouteScreen() {
   }
 
   if (!route) {
+    const unchecked = failure !== "blocked";
     return (
       <Screen scroll={false}>
         {loading ? <Loading /> : null}
         {!loading ? (
           <View style={styles.centre}>
-            <Muted>{t("route.none")}</Muted>
+            <Text style={styles.emptyText}>{t(unchecked ? "route.unchecked" : "route.none")}</Text>
+            {/* The host it could not reach. Same reasoning as the staleness
+                banner in lib/ui.tsx: on a venue network the answer is usually
+                the wrong address, not no signal, and "no connection" on its
+                own is a dead end for whoever has to fix it. */}
+            {unchecked ? <Text style={styles.host}>{API_BASE_URL}</Text> : null}
             <Button label={t("common.retry")} onPress={load} />
           </View>
         ) : null}
@@ -146,6 +170,8 @@ function RouteMap({ twin, route }: { twin: TwinVenue; route: SafeRoute }) {
 
 const styles = StyleSheet.create({
   centre: { flex: 1, alignItems: "center", justifyContent: "center", gap: 14, padding: 24 },
+  emptyText: { color: C.muted, fontSize: 14, lineHeight: 21, textAlign: "center" },
+  host: { color: C.faint, fontSize: 11, fontFamily: "monospace" },
   cachedCard: { backgroundColor: "#2a2313" },
   mapWrap: { height: 240, borderRadius: 14, overflow: "hidden" },
   map: { flex: 1 },

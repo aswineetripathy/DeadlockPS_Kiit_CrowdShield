@@ -23,6 +23,7 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
+import { API_BASE_URL } from "./api";
 import { LEVEL_COLOR } from "./risk";
 import type { RiskLevel } from "./types";
 
@@ -147,8 +148,15 @@ export function StalenessBanner({ offline, text }: { offline: boolean; text: str
   if (!text && !offline) return null;
   return (
     <View style={[s.banner, offline ? s.bannerOffline : s.bannerFresh]}>
-      <View style={[s.pillDot, { backgroundColor: offline ? C.warn : C.accent }]} />
-      <Text style={[s.bannerText, { color: offline ? C.warn : C.muted }]}>{text}</Text>
+      <View style={s.bannerRow}>
+        <View style={[s.pillDot, { backgroundColor: offline ? C.warn : C.accent }]} />
+        <Text style={[s.bannerText, { color: offline ? C.warn : C.muted }]}>{text}</Text>
+      </View>
+      {/* Which host it cannot reach. "Offline" on its own is a dead end for
+          whoever has to fix it — and on a venue network the answer is usually
+          "the wrong address", not "no signal". Only shown while offline, and
+          it is the app's own configuration, not anybody's data. */}
+      {offline ? <Text style={s.bannerDetail}>{API_BASE_URL}</Text> : null}
     </View>
   );
 }
@@ -198,13 +206,13 @@ const s = StyleSheet.create({
   buttonDisabledText: { color: C.faint },
 
   banner: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
+    gap: 4,
     paddingVertical: 8,
     paddingHorizontal: 12,
     borderRadius: 10,
   },
+  bannerRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+  bannerDetail: { color: C.faint, fontSize: 11, fontFamily: "monospace" },
   bannerFresh: { backgroundColor: C.card },
   bannerOffline: { backgroundColor: "#2a2313" },
   bannerText: { fontSize: 13, fontWeight: "500" },

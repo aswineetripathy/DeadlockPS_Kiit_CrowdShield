@@ -13,19 +13,73 @@ import type {
 } from "./types";
 
 // A phone is a separate device from whatever machine runs the backend, so
-// (unlike the dashboard's dev proxy) there's no same-origin relative path
-// to fall back on — the API host must be reachable on the network. Expo
-// inlines EXPO_PUBLIC_* vars at build time; default to localhost for
-// simulator/emulator use, where it maps back to the dev machine.
-export const API_BASE_URL = process.env.EXPO_PUBLIC_API_URL ?? "http://localhost:8000";
+// (unlike the dashboard's dev proxy) there's no same-origin relative path to
+// fall back on — the API host has to be reachable over the network.
+//
+// **`localhost` is the one answer that is always wrong here.** On a phone it
+// means the phone, so an app pointed at it fails silently and for ever, and
+// the only symptom is the word "Offline". That is precisely what happened on
+// the first real device run: `EXPO_PUBLIC_API_URL` was not exported when the
+// dev server started, the default was baked into the bundle, and the app spent
+// its life politely asking itself for the venue.
+//
+// So the default is derived instead of assumed. During development the dev
+// build already knows the machine it downloaded its JavaScript from —
+// `Constants.expoConfig.hostUri` is something like `192.168.1.12:8081` — and
+// the backend is almost always the same host on port 8000. That makes the
+// common case work with no configuration at all, and it is *derived from a
+// fact* rather than guessed.
+//
+// `EXPO_PUBLIC_API_URL` still wins where the two are not the same machine.
+// Expo inlines it at bundle time, so it must be set in the shell that runs
+// `expo start`, not in eas.json.
+
+import Constants from "expo-constants";
+
+const API_PORT = 8000;
+
+function devServerHost(): string | null {
+  // "192.168.1.12:8081" -> "192.168.1.12". Absent in a release build, which is
+  // the case that must be configured explicitly anyway.
+  const hostUri = Constants.expoConfig?.hostUri;
+  const host = hostUri?.split(":")[0]?.trim();
+  return host && host !== "localhost" && host !== "127.0.0.1" ? host : null;
+}
+
+function resolveBaseUrl(): string {
+  const explicit = process.env.EXPO_PUBLIC_API_URL;
+  if (explicit) return explicit.replace(/\/+$/, "");
+  const host = devServerHost();
+  return host ? `http://${host}:${API_PORT}` : `http://localhost:${API_PORT}`;
+}
+
+export const API_BASE_URL = resolveBaseUrl();
 
 // A phone on a congested venue network fails slowly, not cleanly. Without a
 // deadline the offline path (PRD §10.3) never runs — the app just waits, which
 // is the failure mode the whole degraded mode exists to prevent.
 const TIMEOUT_MS = 6000;
 
+/** A status the server actually returned, as distinct from never reaching it.
+ *
+ * The difference matters in exactly one place and it matters a lot there: the
+ * Safe Route screen. `409` is the routing engine saying, from live twin state,
+ * that every way out of this zone is shut. A timeout or a refused connection
+ * is this phone failing to ask. Those are not the same sentence to put in
+ * front of someone standing in a crowd, and before this class existed the
+ * screen printed the first one for both. */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    statusText: string,
+  ) {
+    super(`${status} ${statusText}`);
+    this.name = "ApiError";
+  }
+}
+
 async function json<T>(res: Response): Promise<T> {
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw new ApiError(res.status, res.statusText);
   return res.json() as Promise<T>;
 }
 
