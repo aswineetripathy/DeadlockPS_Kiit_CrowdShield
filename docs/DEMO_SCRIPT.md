@@ -7,7 +7,9 @@
 > **Record against a local build, not a deployed one** (PRD §17 R5). Network
 > flakiness during a take costs more than any deployment convenience saves.
 > Record in segments — `/v1/sim/control` can put the venue back at any moment
-> in under a second, so a fluffed line costs one `curl`, not one replay.
+> exactly, so a fluffed line costs one `seek`, not one replay. Budget about
+> 2.5 s of real time per simulated minute for that seek (§1), and run it
+> between takes rather than on camera.
 
 Target length **~3:00**. Every number below was read off a live server while
 writing this document; if yours differ, the sim is at a different `t`.
@@ -47,6 +49,23 @@ Checklist:
 seek() { curl -s -X POST localhost:8000/v1/sim/control \
   -H 'content-type: application/json' -d "{\"action\":\"seek\",\"t_min\":$1}" >/dev/null; }
 ```
+
+**Seek off camera, and wait for it.** A seek replays every tick from zero
+through all three sensing lanes, which is what makes the moment it lands on
+identical to a live run — and it costs about **2.5 s per simulated minute**:
+`seek 18` ≈ 42 s, `seek 21.5` ≈ 53 s, `seek 30` ≈ 80 s. The portal stays live
+throughout and the transport bar reads `seeking…`; it is not frozen, it is
+working. Start the seek, let it finish, *then* roll. Budget for it between
+takes rather than discovering it mid-shot.
+
+**Expect the last digit to move between takes.** Occupancy and the CTM are
+deterministic, so "8,865 people inside" is the same every run. The scored
+numbers are not quite: the phone-mesh swarm samples which handsets report,
+the synthetic camera jitters its blobs, and the differential-privacy noise on
+published counts is — by design — a fresh Laplace draw each time. A CRS
+quoted below as 5.8 may read 6.0 on your take. That is the privacy layer
+working, not a broken run; do not re-record chasing an exact match, and
+narrate the level ("all green", "eighty-plus") rather than the decimal.
 
 ---
 

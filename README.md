@@ -49,9 +49,15 @@ verified.
 - A FastAPI backend serving the twin, streaming live scored zone state and
   alerts over WebSocket, and exposing simulator transport control
   (play/pause/seek/speed). Seeking replays every tick through the full
-  pipeline rather than fast-forwarding the physics alone — ~3.4 s to reach the
-  end of the 45-minute scenario — so scrubbing to a moment lands on exactly
-  the state a live run reaches, open alerts and all
+  pipeline — all three sensing lanes included — rather than fast-forwarding
+  the physics alone, so scrubbing to a moment lands on exactly the state a
+  live run reaches, open alerts and all. That fidelity is the whole cost:
+  **~2.5 s per simulated minute** (53 s to the crush at t=21.5, 122 s for the
+  full 45), because every tick renders and re-analyses a camera frame, and
+  dense optical flow is 49 ms of it. The seek runs off the event loop, so the
+  portal stays live and shows `seeking…` while it works. Replaying the sim
+  lane alone — `python scripts/replay.py`, no vision, no mesh — is ~3.4 s for
+  the whole scenario
 - A risk engine that scores crush risk from crowd *physics* rather than
   headcount — Helbing's crowd pressure `P = ρ·σ²ᵥ` at its centre — and returns
   a factor decomposition with every score, so no operator is shown a number
@@ -137,7 +143,8 @@ verified.
 | Vision worker throughput | **12.9 FPS** at 640×480 on CPU (target: ≥10) |
 | Zones under ≥2-modality corroboration | **5** (target: ≥3) |
 
-434 backend tests pass (`apps/api/tests/`); the dashboard type-checks, lints
+462 backend tests pass, with one skipped that needs AI credentials
+(`apps/api/tests/`); the dashboard type-checks, lints
 and production-builds clean; the mobile app type-checks clean and passes all
 21 `expo-doctor` checks.
 
@@ -163,7 +170,11 @@ npm install
 npx expo start          # finds the backend on this machine; see .env.example
 ```
 
-Open the dashboard, hit play. Each app's own README has more detail.
+Open the dashboard, hit play. Each app's own README has more detail, and
+**[`INSTRUCTIONS.txt`](INSTRUCTIONS.txt)** is the long form of the above:
+every step verified end to end, what each one should print, how to drive the
+simulation, the phone-on-the-same-Wi-Fi checklist, and a troubleshooting
+section for the things that actually go wrong.
 
 ## Layout
 
@@ -189,7 +200,8 @@ docs/
   DEMO_SCRIPT.md             The demo video, shot by shot
   SUBMISSION.md              Definition of Done, marked honestly
   deck/index.html            The pitch deck — 10 slides, prints to PDF
-config.yaml    Every calibration constant in the system (PRD Appendix B)
+config.yaml       Every calibration constant in the system (PRD Appendix B)
+INSTRUCTIONS.txt  Step-by-step manual start, verification and troubleshooting
 ```
 
 **Start here:** [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for what talks to
@@ -198,14 +210,25 @@ not.
 
 ## Honesty notes
 
-Nine real bugs found and fixed so far, documented in `apps/api/README.md`
+Twelve real bugs found and fixed so far, documented in `apps/api/README.md`
 rather than swept under the rug — including one in Phase 1's emitted velocity
 variance that would have quietly collapsed the risk model into a density
 threshold, one that kept an alert open over a crush an approved intervention
-had already prevented, and three that only a browser could find: a chart that
+had already prevented, and four that only a browser could find: a chart that
 drew nothing, a forecast line that vanished the moment a counterfactual was
-previewed over it, and a map that stopped resizing exactly when an alert
-appeared.
+previewed over it, a map that stopped resizing exactly when an alert
+appeared, and a map that came up blank about one load in two — style loaded,
+source loaded, all fourteen features answering `queryRenderedFeatures`, and
+not one frame ever painted.
+
+The last three found in a single pass over the running system are worth
+naming, because two of them were in the demo's own control surface. A seek
+ran its ~50 s replay directly on the event loop, so the portal froze solid
+for the whole scrub — `/healthz` timed out — which is the opposite of what
+`/v1/sim/control` exists for. The tick loop slept a full interval *after*
+each tick instead of pacing against a deadline, so the transport bar showed
+a speed the simulator was not running at: 8× measured 5×, 16× measured 9×.
+Both are fixed and measured; the third is the blank map above.
 
 The risk model's weights are **hand-set from published crowd-safety
 literature, not learned.** With no labelled stampede dataset, a learned model
@@ -248,10 +271,14 @@ working provider, a broken one, or none — all three asserted in
 The dashboard has been driven end to end in a real browser — seek to the
 crush, read the alert, preview a counterfactual, approve it, watch the alert
 clear and the observed curve land against the promised one — and every view
-was opened. It has **no automated frontend tests**: the three rendering bugs
-above were found by looking, and would be found by looking again. That is the
-honest state of it, and a test harness is a Phase 8 decision, not a claim to
-make now.
+was opened. It has **no automated frontend tests**: the four rendering bugs
+above were found by looking, and would be found by looking again. The blank
+map is the clearest argument for that harness — it survived a full
+browser pass, a production build, `tsc`, and `oxlint`, because every check
+the project runs was checking whether the state was right, and the state
+*was* right. Only a pair of eyes on a canvas caught that the pixels were
+missing. That is the honest state of it, and a test harness is a Phase 8
+decision, not a claim to make now.
 
 **Notifications need a development build; everything else in the app runs in
 Expo Go.** A physical Android test found why: `expo-notifications` dropped

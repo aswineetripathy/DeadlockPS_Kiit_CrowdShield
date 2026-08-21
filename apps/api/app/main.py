@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -157,6 +158,16 @@ class SimController:
     async def set_speed(self, speed: float) -> None:
         self.speed = max(1.0, min(16.0, speed))
 
+    def _seek_blocking(self, t_min: float) -> list[AlertEvent]:
+        self.engine.reset()
+        self.pipeline.reset()
+        target = max(0.0, t_min)
+        events: list[AlertEvent] = []
+        while self.engine.state.t_min < target:
+            ticks = self.engine.step()
+            events += self.pipeline.process_tick(ticks).alert_events
+        return events
+
     async def seek(self, t_min: float) -> list[AlertEvent]:
         """Deterministic fast-forward from t=0.
 
@@ -164,20 +175,18 @@ class SimController:
         CTM: rate-of-change regressions, Holt windows, level hysteresis and
         alert persistence are all stateful over ticks, so a seek that only
         advanced the physics would land on a state no live run ever produces —
-        a corridor at 5 p/m^2 with no trend behind it and no alert open. The
-        cost of doing it properly is a few seconds for the full 45-minute
-        scenario, which is the right trade for `/v1/sim/control` being able
-        to reproduce a moment exactly rather than approximately.
+        a corridor at 5 p/m^2 with no trend behind it and no alert open.
+
+        Run on a worker thread, for the same reason `run_locked` is: with the
+        synthetic lanes on, one tick is ~85 ms of straight-line CPU (dense
+        optical flow dominates), so replaying to the crush is ~50 s of it.
+        On the event loop that stalls every WebSocket in the building — the
+        dashboard freezes mid-scrub, which is precisely the demo control
+        this endpoint exists to make smooth. The lock still serialises it
+        against the tick loop and the counterfactual sweep.
         """
         async with self._lock:
-            self.engine.reset()
-            self.pipeline.reset()
-            target = max(0.0, t_min)
-            events: list[AlertEvent] = []
-            while self.engine.state.t_min < target:
-                ticks = self.engine.step()
-                events += self.pipeline.process_tick(ticks).alert_events
-            return events
+            return await asyncio.to_thread(self._seek_blocking, t_min)
 
     async def reset(self) -> None:
         async with self._lock:
@@ -186,10 +195,17 @@ class SimController:
             self.running = False
             self.speed = 1.0
 
+    def _tick_blocking(self):
+        ticks = self.engine.step()
+        return self.pipeline.process_tick(ticks)
+
     async def tick_once(self):
+        # Off-thread for the same reason as `seek` — see there. One tick is
+        # ~85 ms with the synthetic lanes on, and at 16x the whole tick
+        # budget is 125 ms, so running it inline leaves almost nothing for
+        # the broadcast it is supposed to be feeding.
         async with self._lock:
-            ticks = self.engine.step()
-            return self.pipeline.process_tick(ticks)
+            return await asyncio.to_thread(self._tick_blocking)
 
     async def run_locked(self, fn, *args, **kwargs):
         """Run something that reads (or reconfigures) live crowd state.
@@ -315,8 +331,20 @@ def _audit_alert_events(events: list[AlertEvent]) -> None:
 
 async def _tick_loop() -> None:
     """Background driver: when running, advances the sim and broadcasts a
-    TickMessage every tick of *simulated* time, paced by `speed`."""
+    TickMessage every tick of *simulated* time, paced by `speed`.
+
+    Paced against a deadline, not by sleeping a whole interval after the
+    work. Sleeping `tick_seconds / speed` *after* a tick makes the real
+    period (work + interval), so the sim runs slower than the speed the
+    transport bar is displaying — and worse the faster you ask for, since
+    the work is a fixed ~85 ms against an interval that keeps shrinking:
+    8x measured 5x, 16x measured 9x. The deadline absorbs the work instead.
+    A deadline that has already passed (the sim cannot keep up, or speed was
+    just raised) yields rather than sleeping, and is reset from `now` so a
+    slow stretch doesn't bank a burst of catch-up ticks.
+    """
     try:
+        deadline = time.monotonic()
         while True:
             if state.sim.running and state.engine.state.t_min >= state.engine.scenario.duration_min:
                 state.sim.running = False
@@ -328,9 +356,16 @@ async def _tick_loop() -> None:
                     if ev.kind == "opened":
                         await _push_recommendations(ev.alert.zone_id)
                 await state.manager.broadcast(state.sim.status_message())
-                await asyncio.sleep(state.engine.tick_seconds / state.sim.speed)
+                deadline += state.engine.tick_seconds / state.sim.speed
+                remaining = deadline - time.monotonic()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
+                else:
+                    deadline = time.monotonic()
+                    await asyncio.sleep(0)
             else:
                 await asyncio.sleep(0.2)
+                deadline = time.monotonic()
     except asyncio.CancelledError:
         pass
 

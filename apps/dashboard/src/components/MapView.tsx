@@ -58,6 +58,7 @@ export function MapView({ twin, zones, onHoverZone, layers }: Props) {
   const mapRef = useRef<MapLibreMap | null>(null);
   const particlesRef = useRef<ParticleSystem | null>(null);
   const markersRef = useRef<Marker[]>([]);
+  const repaintPumpRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const zonesRef = useRef(zones);
   zonesRef.current = zones;
   const layersRef = useRef(layers);
@@ -167,11 +168,39 @@ export function MapView({ twin, zones, onHoverZone, layers }: Props) {
         const marker = new Marker({ element: el, anchor: "center" }).setLngLat(ringCentroid(z.polygon)).addTo(map);
         markersRef.current.push(marker);
       }
+
+      // Pump a few repaints after load, or the map can come up blank.
+      //
+      // The failure is intermittent and looks like missing data rather than
+      // a paint bug: `isStyleLoaded()` is true, the source and all three
+      // layers exist, all 14 features answer `queryRenderedFeatures`, the
+      // centre and zoom are right — and the canvas is empty. `loaded()` is
+      // false, and a single `triggerRepaint()` fills it in immediately, so
+      // the frame is simply never scheduled.
+      //
+      // A live tick hides it: `paintZones` sets feature state, which
+      // schedules a repaint. But seeking to an alert leaves the simulator
+      // *paused*, no tick is coming, and that is the one frame the whole
+      // demo is built around — so it strands exactly where it matters.
+      //
+      // Hooking `sourcedata`/`isSourceLoaded` was not reliable enough (it
+      // still came up blank about one load in two), so this brute-forces
+      // the first ~3 s instead: ~12 repaint requests, self-cancelling, and
+      // a no-op on a map that is already drawing. `resize()` rides along
+      // because the pane's height changes after construction — an open
+      // alert adds a strip above it.
+      const pump = setInterval(() => map.triggerRepaint(), 250);
+      repaintPumpRef.current = pump;
+      setTimeout(() => clearInterval(pump), 3000);
+      map.resize();
+      map.triggerRepaint();
     });
 
     particlesRef.current = new ParticleSystem(twin.zones, twin.origin_lon, twin.origin_lat);
 
     return () => {
+      if (repaintPumpRef.current) clearInterval(repaintPumpRef.current);
+      repaintPumpRef.current = null;
       for (const m of markersRef.current) m.remove();
       markersRef.current = [];
       map.remove();

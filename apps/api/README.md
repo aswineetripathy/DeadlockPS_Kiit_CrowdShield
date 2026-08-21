@@ -46,8 +46,10 @@ even when uvicorn is bound correctly.
 pytest tests/ -v
 ```
 
-434 tests. The twin graph (connectivity, the East-Corridor cut-vertex
-invariant the scripted scenario depends on), the CTM engine (congestion
+463 tests — 462 pass, and one (after-action report generation) skips itself
+without AI credentials, since the 503 path it would otherwise take is
+asserted by its neighbour. The twin graph (connectivity, the East-Corridor
+cut-vertex invariant the scripted scenario depends on), the CTM engine (congestion
 timing, population conservation, event application, reset correctness, and the
 calibrated kinematics it emits), the risk engine (the score and its
 decomposition, level hysteresis, both TTC estimators), the alert gate
@@ -229,6 +231,42 @@ Scenarios in `data/scenarios/`:
    moment this map has to be right is the moment an alert opens. Fixed with a
    `ResizeObserver` on the container, which also covers the seek banner and
    ordinary window resizes.
+
+10. **A seek ran its whole replay on the event loop.** `SimController.seek`
+    stepped the engine and pipeline synchronously inside an `async def`, and
+    with the synthetic lanes on one tick is ~85 ms of straight-line CPU
+    (dense optical flow is 49 ms of it) — so seeking to the crush was ~50 s
+    of blocking. Nothing else was served for that whole window: no WebSocket
+    ticks, no HTTP, `/healthz` timing out three probes in a row. The portal
+    froze solid during exactly the scrub `/v1/sim/control` exists to make
+    smooth. `run_locked` already documented this hazard and used
+    `asyncio.to_thread` for a 0.2 s sweep; the seek was 250x longer and did
+    not. Fixed by moving both `seek` and `tick_once` onto a worker thread
+    under the same lock. Measured after: `/healthz` answers in ~1.7 ms
+    mid-seek.
+11. **The simulator ran slower than the speed the transport bar showed.**
+    `_tick_loop` slept a full `tick_seconds / speed` *after* doing the tick
+    work, making the real period `work + interval`. Since the work is a
+    roughly fixed ~85 ms against an interval that shrinks as speed rises, the
+    error grew with the number asked for: 4x measured 3.0x, 8x measured 5.0x,
+    16x measured 9.0x. Only 1x was honest. Fixed by pacing against a deadline
+    that absorbs the work, resetting from `now` when it has already passed so
+    a slow stretch cannot bank a burst of catch-up ticks. Measured after:
+    4x -> 4.00x, 8x -> 7.99x, 16x -> 15.99x.
+12. **The venue map came up blank about one load in two.** Every check the
+    project runs passed, because every one of them checked state and the
+    state was correct: `isStyleLoaded()` true, the `zones` source and all
+    three layers present, all fourteen features answering
+    `queryRenderedFeatures`, centre and zoom right — and not one frame ever
+    painted. A single `triggerRepaint()` filled it in instantly with nothing
+    else changed, which is what identified it as a scheduling problem rather
+    than missing data. A live tick masked it (`paintZones` sets feature
+    state, which schedules a repaint), so it only appeared with the simulator
+    *paused* — which is the state a seek leaves it in, and the frame the
+    whole demo is built around. Hooking `sourcedata`/`isSourceLoaded` was not
+    reliable enough; fixed with a short self-cancelling repaint pump after
+    load (`apps/dashboard/src/components/MapView.tsx`). Verified over six
+    consecutive reloads in the state that used to fail.
 
 The `test_population_is_conserved` test also had to be corrected once bug #1
 was fixed: it assumed no one ever exits the venue, which stopped being true

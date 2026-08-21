@@ -1,0 +1,567 @@
+===============================================================================
+CROWDSHIELD - MANUAL START INSTRUCTIONS
+How to bring the whole system up by hand, from a clean clone, step by step.
+===============================================================================
+
+Everything below was run and verified on 21 August 2026 on Fedora Linux
+(Python 3.14.7, Node v22.23.1, npm 10.9.8). Commands are written for bash.
+
+The system is three processes. You need the first one always; the second for
+the control-room portal; the third only if you want the phone app.
+
+    1. Backend      apps/api        FastAPI          http://localhost:8000
+    2. Dashboard    apps/dashboard  Vite + React     http://localhost:5173
+    3. Mobile       apps/mobile     Expo             http://localhost:8081
+
+Use a separate terminal for each. They all stay running in the foreground.
+
+
+===============================================================================
+PART 0 - WHAT YOU NEED BEFORE YOU START
+===============================================================================
+
+  * Python 3.11 or newer          check with:  python3 --version
+  * Node.js 20 or newer           check with:  node --version
+  * npm                           check with:  npm --version
+  * git
+
+Nothing else is required. No database to install, no Docker, no API key, no
+GPU. The AI layer is the only optional extra and the system runs fully
+without it (see PART 6).
+
+Set a variable for the repo path so you can paste the rest verbatim:
+
+    export CS=/home/aswinee/Dev/CrowdShield
+
+If you cloned somewhere else, point CS at that directory instead.
+
+
+===============================================================================
+PART 1 - ONE-TIME SETUP
+===============================================================================
+
+Do this once per clone. Skip to PART 2 on later runs.
+
+-------------------------------------------------------------------------------
+1.1  Backend - create the virtualenv and install dependencies
+-------------------------------------------------------------------------------
+
+    cd $CS/apps/api
+    python3 -m venv .venv
+    source .venv/bin/activate
+    pip install --upgrade pip
+    pip install -r requirements-dev.txt
+
+  requirements-dev.txt pulls in requirements.txt plus pytest. This installs
+  FastAPI, uvicorn, pydantic, networkx, numpy, opencv-python-headless, pyyaml,
+  httpx and the anthropic SDK. Roughly 150 MB, about a minute on a warm cache.
+
+  NOTE ON THE VISION LANE: the default detector is OpenCV-only and needs
+  nothing further - the camera lane works out of the box. requirements-vision.txt
+  installs Ultralytics YOLO11n instead (PRD 5.3's named detector), but it drags
+  in torch at about a gigabyte. You do not need it for any demo or measurement
+  in this document. If you do want it:
+
+      pip install -r requirements-vision.txt
+
+-------------------------------------------------------------------------------
+1.2  Dashboard - install node modules
+-------------------------------------------------------------------------------
+
+    cd $CS/apps/dashboard
+    npm install
+
+-------------------------------------------------------------------------------
+1.3  Mobile - install node modules (only if you want the phone app)
+-------------------------------------------------------------------------------
+
+    cd $CS/apps/mobile
+    npm install
+
+  Confirm the toolchain is happy:
+
+      npx expo-doctor
+
+  Expected: "21/21 checks passed. No issues detected!"
+
+
+===============================================================================
+PART 2 - START THE BACKEND            (terminal 1)
+===============================================================================
+
+    cd $CS/apps/api
+    source .venv/bin/activate
+    uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+  Leave it running. You should see "Application startup complete."
+
+  WHY --host 0.0.0.0 AND NOT THE DEFAULT: uvicorn otherwise binds to
+  127.0.0.1, which is reachable only from this machine. The phone app then
+  fails on every request for ever and the only symptom is the word "Offline".
+  If no phone is involved, 127.0.0.1 is fine.
+
+  WHY PORT 8000 SPECIFICALLY: the dashboard's dev proxy targets
+  http://127.0.0.1:8000 (hardcoded in apps/dashboard/vite.config.ts) and the
+  phone app assumes port 8000 on the dev-server host. Changing the port means
+  editing both.
+
+  VERIFY (in any other terminal):
+
+      curl http://localhost:8000/healthz
+
+  Expected exactly:
+
+      {"ok":true,"venue":"mela-ground"}
+
+  Two more worth checking:
+
+      curl -s http://localhost:8000/v1/twin | head -c 200
+      curl -s http://localhost:8000/v1/sim/status
+
+  The second should report state "stopped", t_min 0.0, and the scenario name
+  "Evening darshan surge with corridor counterflow".
+
+
+===============================================================================
+PART 3 - START THE DASHBOARD          (terminal 2)
+===============================================================================
+
+    cd $CS/apps/dashboard
+    npm run dev
+
+  Leave it running. Open http://localhost:5173 in a browser.
+
+  VERIFY the proxy is reaching the backend - all three must return 200:
+
+      curl -s -o /dev/null -w "%{http_code}\n" http://localhost:5173/v1/twin
+      curl -s -o /dev/null -w "%{http_code}\n" http://localhost:5173/v1/state
+      curl -s -o /dev/null -w "%{http_code}\n" http://localhost:5173/healthz
+
+  If the page loads but every panel is empty, the backend is not on port 8000.
+
+  The header shows a live connection indicator and, when no AI credentials are
+  configured, an "AI off" badge. That badge is expected and correct - see
+  PART 6.
+
+
+===============================================================================
+PART 4 - DRIVE THE SIMULATION
+===============================================================================
+
+Nothing moves until you start the simulator. Two ways: the transport bar at
+the bottom of the portal, or curl.
+
+Define the helper once per terminal:
+
+    seek() { curl -s -X POST localhost:8000/v1/sim/control \
+      -H 'content-type: application/json' \
+      -d "{\"action\":\"seek\",\"t_min\":$1}" >/dev/null; }
+
+-------------------------------------------------------------------------------
+4.1  The controls
+-------------------------------------------------------------------------------
+
+    # play
+    curl -s -X POST localhost:8000/v1/sim/control \
+      -H 'content-type: application/json' -d '{"action":"start"}'
+
+    # pause
+    curl -s -X POST localhost:8000/v1/sim/control \
+      -H 'content-type: application/json' -d '{"action":"pause"}'
+
+    # playback speed, 1 to 16
+    curl -s -X POST localhost:8000/v1/sim/control \
+      -H 'content-type: application/json' -d '{"action":"speed","speed":8}'
+
+    # back to t=0, clears alerts, tasks, ledger and incidents
+    curl -s -X POST localhost:8000/v1/sim/control \
+      -H 'content-type: application/json' -d '{"action":"reset"}'
+
+    # jump to a moment
+    seek 21.5
+
+  The field is "action". Sending "command" returns a 422.
+
+-------------------------------------------------------------------------------
+4.2  Seeking takes real time - this is expected
+-------------------------------------------------------------------------------
+
+  A seek replays every tick from zero through all three sensing lanes, which
+  is what makes the moment it lands on identical to a live run rather than an
+  approximation of one. Measured cost is about 2.5 seconds per simulated
+  minute:
+
+      seek 18     about 44 s
+      seek 21.5   about 53 s
+      seek 30     about 80 s
+      seek 45     about 122 s
+
+  Dense optical flow on the camera lane is most of it (49 ms of every tick).
+
+  The portal stays fully responsive while a seek runs and the transport bar
+  reads "seeking...". It is working, not frozen. Start the seek, let it
+  finish, then record or demo.
+
+-------------------------------------------------------------------------------
+4.3  The 60-second tour
+-------------------------------------------------------------------------------
+
+    seek 18            # wait ~44 s. Venue calm: 8,865 people, all 14 zones green
+    seek 21.5          # wait ~53 s. The barricade has collapsed; Z05 alert is open
+
+  Then, with the portal open:
+
+    * The Risk Board ranks zones by Crush Risk Score. Z05 East Corridor is top.
+    * Click Z05 for the drill-down: the pressure curve with its forecast, and
+      the driver decomposition showing pressure and compression - not raw
+      density - carrying the score.
+    * The recommendation cards on the right rail are already populated. Preview
+      one to overlay its predicted curve, then Approve to apply it.
+    * Approving reconfigures the twin, dispatches a marshal task, broadcasts to
+      the affected zones and writes the audit ledger.
+
+  Check the fan-out from the command line:
+
+      curl -s localhost:8000/v1/alerts?active=true
+      curl -s "localhost:8000/v1/interventions/recommend?zone=Z05"
+      curl -s localhost:8000/v1/tasks
+      curl -s localhost:8000/v1/audit/verify
+
+  The last should return {"intact":true,"entries":N} with N greater than zero
+  once an alert has opened.
+
+  docs/DEMO_SCRIPT.md is the full shot-by-shot version of this.
+
+
+===============================================================================
+PART 5 - START THE MOBILE APP         (terminal 3, optional)
+===============================================================================
+
+Only needed if you want the Companion app on a real phone or an emulator.
+
+-------------------------------------------------------------------------------
+5.1  Start the Expo dev server
+-------------------------------------------------------------------------------
+
+    cd $CS/apps/mobile
+    npx expo start
+
+  A QR code appears. Scan it with Expo Go, or press "a" for an Android
+  emulator, "i" for an iOS simulator.
+
+  You should not need to set the API URL. With EXPO_PUBLIC_API_URL unset the
+  app takes the host from the dev server it downloaded its bundle from and
+  assumes the backend is that same machine on port 8000.
+
+-------------------------------------------------------------------------------
+5.2  If the app says "Offline"
+-------------------------------------------------------------------------------
+
+  Work through these in order.
+
+  a) Is the backend bound to all interfaces? It must have been started with
+     --host 0.0.0.0 (PART 2). Confirm:
+
+         ss -lntp | grep 8000
+
+     You want 0.0.0.0:8000, not 127.0.0.1:8000.
+
+  b) Find this machine's LAN address:
+
+         ip -4 addr show scope global | grep -oP '(?<=inet\s)\d+(\.\d+){3}'
+
+     On this machine that is 192.168.1.12. Yours may differ.
+
+  c) Is the firewall in the way? Fedora ships firewalld enabled, and it is
+     active on this machine. Open the two ports for the current session:
+
+         sudo firewall-cmd --add-port=8000/tcp
+         sudo firewall-cmd --add-port=8081/tcp
+
+     Add --permanent to both to survive a reboot.
+
+  d) From another device on the same Wi-Fi, confirm the backend answers:
+
+         curl http://192.168.1.12:8000/healthz
+
+  e) Only if the phone and the backend are genuinely on different machines,
+     set the URL explicitly. It is inlined at bundle time, so it must be
+     exported in the shell that starts Expo:
+
+         EXPO_PUBLIC_API_URL=http://192.168.1.12:8000 npx expo start
+
+     Never use "localhost" here. On a phone that means the phone.
+
+-------------------------------------------------------------------------------
+5.3  Expo Go vs a development build
+-------------------------------------------------------------------------------
+
+  Everything runs in Expo Go except push notifications, which need a
+  development build - expo-notifications dropped Android support in Expo Go
+  from SDK 53.
+
+      npm run start:go     # force Expo Go
+      npm run start:dev    # force a development build
+
+  docs/COMPANION.md section 8 says which capability belongs to which runtime.
+
+
+===============================================================================
+PART 6 - THE AI LAYER                 (optional)
+===============================================================================
+
+Without credentials the server starts normally, GET /v1/ai/status reports
+what is missing, the portal shows "AI off", and everything else is
+unaffected. Incident reports still cluster - by zone and category rather than
+by reading the text. The risk engine, alert gate and intervention engine
+import nothing from the AI layer, so none of the safety path depends on this.
+
+To turn it on:
+
+    cd $CS/apps/api
+    cp .env.example .env
+    # edit .env and set your provider and key
+
+The .env file is NOT loaded automatically. Export it in the shell that starts
+uvicorn, before starting it:
+
+    cd $CS/apps/api
+    set -a; . ./.env; set +a
+    uvicorn app.main:app --reload --host 0.0.0.0 --port 8000
+
+Two providers are supported:
+
+    AI_PROVIDER=anthropic    ANTHROPIC_API_KEY=sk-ant-...
+    AI_PROVIDER=openrouter   OPENROUTER_API_KEY=sk-or-v1-...   # free models
+
+VERIFY:
+
+    curl -s localhost:8000/v1/ai/status
+
+  With credentials loaded this reports "available": true and the model name.
+  Without them it reports "available": false plus the variable to set.
+
+WHAT WORKS ON WHICH PROVIDER: the copilot (tool use, streaming, proposals)
+has been run live on OpenRouter free models and works. Structured output -
+multilingual broadcast generation and incident normalisation - does not
+survive a free model; the endpoint returns a 503 naming the reason rather
+than silently producing something wrong. That path needs an Anthropic key.
+docs/AI_LAYER.md sections 3 and 9 have the measured matrix.
+
+Try the copilot once the venue is at an interesting moment:
+
+    curl -N -X POST localhost:8000/v1/copilot/message \
+      -H 'content-type: application/json' \
+      -d '{"message":"What is the current state of Z05?"}'
+
+  It streams Server-Sent Events: thinking, then tool_use, then tool_result,
+  then text. Seeing a real tool_use in that stream is the point - it is
+  reading live state, not inventing numbers.
+
+
+===============================================================================
+PART 7 - RUNNING THE TESTS AND REPRODUCING THE MEASUREMENTS
+===============================================================================
+
+-------------------------------------------------------------------------------
+7.1  Backend test suite
+-------------------------------------------------------------------------------
+
+    cd $CS/apps/api
+    source .venv/bin/activate
+    python -m pytest -q
+
+  Expected: 462 passed, 1 skipped. Takes about 2.5 minutes.
+
+-------------------------------------------------------------------------------
+7.2  Dashboard checks
+-------------------------------------------------------------------------------
+
+    cd $CS/apps/dashboard
+    npx tsc -b --force      # typecheck, silent on success
+    npm run lint            # oxlint
+    npm run build           # production build
+
+-------------------------------------------------------------------------------
+7.3  Mobile checks
+-------------------------------------------------------------------------------
+
+    cd $CS/apps/mobile
+    npx tsc --noEmit
+    npx expo-doctor
+
+-------------------------------------------------------------------------------
+7.4  The headline numbers, reproduced
+-------------------------------------------------------------------------------
+
+  These run headless against the same pipeline the server uses. No server
+  needs to be running.
+
+    cd $CS
+
+    # Alert lead time on the surge scenario
+    apps/api/.venv/bin/python apps/api/scripts/replay.py
+
+      Expect: one alert at t=21.23, Z05, and a lead of about 8.6 min over the
+      observed Red crossing. Takes about 5 s.
+
+    # False alarms on two hours of benign but busy crowd
+    apps/api/.venv/bin/python apps/api/scripts/replay.py --scenario busy-but-safe
+
+      Expect: "alerts opened: 0".
+
+    # All three sensing lanes fused, the way the server runs it
+    apps/api/.venv/bin/python apps/api/scripts/replay.py --multimodal
+
+      Expect the alert corroborated by cam-east-corridor, mesh and sim.
+      Takes about 2 minutes - this is the optical-flow cost from 4.2.
+
+    # The counterfactual engine: sweep, approve, and measure the outcome
+    apps/api/.venv/bin/python apps/api/scripts/replay.py --intervene Z05@21.5
+
+    # Regenerate docs/API.md from the live OpenAPI schema
+    cd $CS/apps/api && python scripts/gen_api_docs.py
+    #   or check it has not drifted:
+    cd $CS/apps/api && python scripts/gen_api_docs.py --check
+
+  NOTE: the scored numbers move slightly between runs. The phone-mesh swarm
+  samples which handsets report, the synthetic camera jitters its blobs, and
+  the differential-privacy noise on published counts is a fresh Laplace draw
+  every time. Occupancy and the CTM physics are deterministic; a CRS of 5.8
+  reading 6.0 on your run is the privacy layer working as designed.
+
+
+===============================================================================
+PART 8 - STOPPING EVERYTHING
+===============================================================================
+
+Ctrl-C in each terminal. If something is left holding a port:
+
+    ss -lntp | grep -E ':(8000|5173|8081)'
+    pkill -f "uvicorn app.main"
+    pkill -f "vite"
+    pkill -f "expo start"
+
+Nothing persists between runs. All state - zone history, alerts, tasks, the
+audit ledger, incidents - lives in process memory and is gone when the
+backend stops. There is no database file to clean up.
+
+
+===============================================================================
+PART 9 - TROUBLESHOOTING
+===============================================================================
+
+Dashboard loads but every panel is empty
+    The backend is not on port 8000. The vite proxy target is hardcoded in
+    apps/dashboard/vite.config.ts.
+
+Dashboard shows nothing changing
+    The simulator is stopped. Press play in the transport bar, or POST
+    {"action":"start"} to /v1/sim/control.
+
+A seek appears to hang
+    It is not hung. See 4.2 - a seek costs about 2.5 s per simulated minute,
+    so seek 45 takes about two minutes. The portal stays responsive and the
+    transport bar reads "seeking...".
+
+422 from /v1/sim/control
+    The field is "action", not "command". Valid values: start, pause, seek,
+    speed, reset. A seek needs t_min; a speed change needs speed (1 to 16).
+
+Phone app says "Offline"
+    Work through 5.2 in order. It is almost always the bind address or
+    firewalld.
+
+"AI off" badge in the portal header
+    Expected with no credentials. See PART 6. Nothing else is affected.
+
+503 from /v1/broadcast/draft
+    Expected on a free OpenRouter model - structured output does not survive
+    one. The error names the reason. Use an Anthropic key for that path.
+
+Alert shows level orange while CRS reads 29
+    Not a bug. Levels de-escalate one step per hold period by design, so a
+    zone that spiked and is recovering lags its instantaneous score. This is
+    the hysteresis that stops alerts flapping (PRD 6.6).
+
+ModuleNotFoundError when running a script
+    Use the venv interpreter: apps/api/.venv/bin/python, or activate the venv
+    first. The scripts put apps/api on sys.path themselves, so they can be run
+    from any directory.
+
+
+===============================================================================
+PART 10 - WHERE TO READ NEXT
+===============================================================================
+
+    docs/PRD.md                      The build contract. Start here.
+    docs/ARCHITECTURE.md             What talks to what, and the tick path.
+    docs/API.md                      HTTP and WebSocket reference.
+    docs/DEMO_SCRIPT.md              The demo video, shot by shot.
+    docs/RISK_MODEL.md               How risk is scored and calibrated.
+    docs/INTERVENTIONS.md            The counterfactual engine.
+    docs/AI_LAYER.md                 The copilot, and what is not verified.
+    docs/COMPANION.md                The phone app and its privacy boundary.
+    docs/PRIVACY_AND_COMPLIANCE.md   Controls matrix and DPDP mapping.
+    docs/SUBMISSION.md               Definition of Done, marked honestly.
+    config.yaml                      Every calibration constant in the system.
+
+===============================================================================
+
+===============================================================================
+APPENDIX - NOTES FROM THE VERIFICATION PASS (21 August 2026)
+===============================================================================
+
+Three bugs were found by running the system and fixed. Two of them changed
+how the portal behaves, so they are worth knowing about while you test.
+
+  1. A seek used to freeze the whole portal.
+     The replay ran on the server's event loop, so for the ~50 s of a seek
+     nothing else was served - no WebSocket ticks, no HTTP, /healthz timed
+     out. Fixed: it runs on a worker thread. The portal now stays live and
+     the transport bar reads "seeking..." while it works.
+
+  2. Playback ran slower than the speed shown.
+     The tick loop slept a full interval after each tick rather than pacing
+     against a deadline, so requesting 8x delivered 5x and 16x delivered 9x.
+     Fixed: deadline pacing. Measured after the fix - 4x -> 4.00x,
+     8x -> 7.99x, 16x -> 15.99x.
+
+  3. The venue map came up blank about one load in two.
+     Everything reported healthy - style loaded, source loaded, all fourteen
+     zones answering queryRenderedFeatures, correct centre and zoom - and the
+     canvas had simply never painted a frame. A live tick hid it, because
+     each tick repaints; but seeking to an alert leaves the simulator paused,
+     which is exactly the frame the demo is built around. Fixed with a short,
+     self-cancelling repaint pump after the map loads. Verified over six
+     consecutive reloads in the state that used to fail.
+
+  Still true after the fix: the map takes a couple of seconds to appear on a
+  fresh load while MapLibre initialises, and longer on the very first load
+  after a build, when its assets are still cold. The rest of the portal is
+  up well before it. Give the page ~5 s before deciding something is wrong,
+  and if the map is ever blank, a reload clears it.
+
+Also worth knowing while testing:
+
+  * Prefer starting the backend WITHOUT --reload for a test or demo session.
+    Any file change restarts the server, and that wipes the simulator back to
+    t=0 along with the alerts, tasks, ledger and incidents. PART 2 uses
+    --reload because it is convenient while editing; drop it when you want a
+    session to survive.
+
+  * The AI layer is on if you exported .env before starting uvicorn. The
+    copilot works on the free OpenRouter model. Broadcast generation and
+    incident normalisation return a 503 naming the reason - free models do
+    not hold strict structured output. That path needs an Anthropic key.
+
+  * A route request from an inner zone (Z06, Z07, Z08, Z09) returns 409
+    "No passable route" once the barricade closes at t=21. That is correct:
+    the East Corridor is a deliberate cut-vertex and those zones really are
+    cut off. The phone app renders that case with its own wording, in all
+    eight languages, rather than showing an error.
+
+  * Scored numbers move slightly between runs by design - see the note at the
+    end of PART 7.
+
+===============================================================================

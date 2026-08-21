@@ -159,7 +159,9 @@ python apps/api/scripts/gen_api_docs.py --check   # fail if stale
 ### The demo video
 
 Follow [`DEMO_SCRIPT.md`](DEMO_SCRIPT.md). Record locally, in segments, with
-`/v1/sim/control` to reset any beat in under a second.
+`/v1/sim/control` to put the venue back on any beat exactly — allowing about
+2.5 s of real time per simulated minute for the seek, and running it between
+takes rather than on camera. `DEMO_SCRIPT.md` §1 has the measured timings.
 
 ---
 
